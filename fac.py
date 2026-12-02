@@ -19,7 +19,8 @@ from typing import cast
 import facere as fac
 import release
 
-# Read by .github/actions/setup-fac/action.yml, so keep it on one line.
+# The oldest release that runs this file, and the one CI runs it on, so this file may use only
+# what that release supports. Read by .github/actions/setup-fac/action.yml, so keep it on one line.
 MINIMUM_FACERE = "0.3.0"
 
 VERSION_FILE = "src/facere/_version.py"
