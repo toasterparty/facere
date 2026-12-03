@@ -153,6 +153,21 @@ def test_root_input_passes_once_the_output_directory_lies_outside_the_root(fac: 
     ]
 
 
+@pytest.mark.project("out_dir_input")
+def test_root_input_passes_with_the_output_directory_the_roots_parent(root: Path, fac: Fac) -> None:
+    project = root / "project"
+    project.mkdir()
+    (root / "fac.py").rename(project / "fac.py")
+
+    result = fac("--out", "..", "tree", cwd=project)
+
+    assert result.status == 2
+    assert result.err.splitlines() == [
+        "fac.py:9:2: error: rule 'build_dir' (../build.tar) inputs .., which holds the output directory .., so its content changes on every build",
+        "Failed after <elapsed>.",
+    ]
+
+
 @pytest.mark.project("shared_function_name")
 def test_two_functions_sharing_a_name_fail(fac: Fac) -> None:
     result = fac("docs")

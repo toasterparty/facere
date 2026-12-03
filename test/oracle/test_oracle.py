@@ -27,7 +27,7 @@ from hypothesis.stateful import (
 
 import facere
 
-from ..helpers import wait_for_later_change_time
+from ..helpers import state_dir, wait_for_later_change_time
 from .family import (
     ENVS,
     FAIL_TEXT,
@@ -45,19 +45,17 @@ from .family import (
 
 _OUT = "build"
 _FRESH_OUT = "../fresh"
-_SETTINGS = settings(
+SETTINGS = settings(
     max_examples=6,
     stateful_step_count=8,
     deadline=None,
     database=None,
     suppress_health_check=list(HealthCheck),
 )
-_LONG_SETTINGS = settings(_SETTINGS, max_examples=100, stateful_step_count=20, derandomize=False)
+_LONG_SETTINGS = settings(SETTINGS, max_examples=100, stateful_step_count=20, derandomize=False)
 _LONG_SHARDS = 8
 _MTIME_STEP_NS = 1_000_000_000
-_SETTLED_CLOCK = SimpleNamespace(
-    time_ns=lambda: time.time_ns() + 10_000_000_000, monotonic=time.monotonic
-)
+_SETTLED_CLOCK = SimpleNamespace(time_ns=lambda: time.time_ns() + 10_000_000_000)
 """A clock 10 s ahead, past the hash cache's racy margin, so every entry an invocation records under it is trusted."""
 
 
@@ -255,11 +253,11 @@ class _IncrementalBuilds(RuleBasedStateMachine):
         self.damaged.add(outputs[output])
         self._count_edit(f"{how.name.lower()} {_OUT}/{output}")
 
-    @precondition(lambda self: (self.root / _OUT / ".fac").exists())
+    @precondition(lambda self: state_dir(self.root / _OUT).exists())
     @rule(is_state_alone=st.booleans())
     def delete_output_directory(self, is_state_alone: bool) -> None:
         """Delete the output directory, or Facere's state alone, which keeps the outputs and forgets every record."""
-        directory = self.root / _OUT / ".fac" if is_state_alone else self.root / _OUT
+        directory = state_dir(self.root / _OUT) if is_state_alone else self.root / _OUT
         shutil.rmtree(directory)
         self.records.clear()
         self.listing = frozenset()
@@ -416,7 +414,7 @@ class _IncrementalBuilds(RuleBasedStateMachine):
         self.capfd.readouterr()
         with pytest.MonkeyPatch.context() as patch:
             if self.is_settled:
-                patch.setattr("facere._build.time", _SETTLED_CLOCK)
+                patch.setattr("facere._cache.time", _SETTLED_CLOCK)
             actual = facere.main(["-C", str(self.root), *args])
         captured = self.capfd.readouterr()
         assert actual == status, self._describe(
@@ -502,11 +500,11 @@ def _read_outputs(out_dir: Path) -> dict[str, File]:
     return {
         path.relative_to(out_dir).as_posix(): File(path.read_bytes(), os.access(path, os.X_OK))
         for path in sorted(out_dir.rglob("*"))
-        if path.is_file() and path.relative_to(out_dir).parts[0] != ".fac"
+        if path.is_file() and not path.is_relative_to(state_dir(out_dir))
     }
 
 
-def _run_machine(
+def run_machine(
     work: Path,
     capfd: pytest.CaptureFixture[str],
     machine_settings: settings,
@@ -525,7 +523,7 @@ def _run_machine(
 def test_incremental_build_matches_a_fresh_build_after_any_edits(
     tmp_path: Path, capfd: pytest.CaptureFixture[str]
 ) -> None:
-    _run_machine(tmp_path / "example", capfd, _SETTINGS, fixed_seed=0)
+    run_machine(tmp_path / "example", capfd, SETTINGS, fixed_seed=0)
 
 
 @pytest.mark.long
@@ -534,4 +532,4 @@ def test_incremental_build_matches_a_fresh_build_over_a_long_run(
     shard: int, tmp_path: Path, capfd: pytest.CaptureFixture[str]
 ) -> None:
     """Each shard explores under a new seed on every run, and a failure prints the seed that repeats it."""
-    _run_machine(tmp_path / "example", capfd, _LONG_SETTINGS, fixed_seed=None)
+    run_machine(tmp_path / "example", capfd, _LONG_SETTINGS, fixed_seed=None)

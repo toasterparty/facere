@@ -1,3 +1,4 @@
+import ast
 import importlib.util
 import json
 import os
@@ -13,6 +14,7 @@ from typing import Any, NamedTuple
 
 REPO = Path(__file__).parents[1]
 EXAMPLES = REPO / "doc" / "examples"
+TARGET_DECORATORS = frozenset({"fac.rule", "fac.task"})
 
 
 class Result(NamedTuple):
@@ -147,6 +149,15 @@ def copy_example(name: str, tmp_path: Path) -> Path:
     return root
 
 
+def is_target_definition(node: ast.FunctionDef) -> bool:
+    """Return whether the parsed function is a target: decorated with `fac.rule` or `fac.task`, called or bare."""
+    for decorator in node.decorator_list:
+        callee = decorator.func if isinstance(decorator, ast.Call) else decorator
+        if ast.unparse(callee) in TARGET_DECORATORS:
+            return True
+    return False
+
+
 def load_module(path: Path) -> ModuleType:
     """Return the module at `path`, which `--import-mode=importlib` leaves off `sys.path`."""
     spec = importlib.util.spec_from_file_location(path.stem, path)
@@ -154,6 +165,11 @@ def load_module(path: Path) -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def state_dir(out_dir: Path) -> Path:
+    """Return the directory holding Facere's state for the output directory `out_dir`."""
+    return out_dir / ".fac"
 
 
 def edit(path: Path, old: str, new: str) -> None:

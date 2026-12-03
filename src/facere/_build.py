@@ -7,31 +7,31 @@ import contextlib
 import enum
 import os
 import posixpath
-import shlex
 import threading
 import time
-from collections.abc import Callable, Container, Iterable
+from collections.abc import Callable, Iterable
 from collections.abc import Set as AbstractSet
 from typing import Literal
 
 from facere import _state
+from facere._audit import ensure_audit_hook
 from facere._cache import HashCache, Hashed, Look, Snapshot, iter_listed_files
-from facere._collect import Definition, Project, VirtualEntry
+from facere._collect import Project
+from facere._command import format_command_failure
 from facere._context import (
-    STATE_FILE_NAME,
     Context,
     Recipe,
     calc_path_key,
     iter_self_and_parents,
     normalize,
 )
+from facere._define import Definition
 from facere._diagnostics import (
     Diagnostic,
     FacereError,
     Note,
-    format_entering,
     format_error,
-    format_leaving,
+    format_exception,
 )
 from facere._engine import (
     Built,
@@ -49,16 +49,11 @@ from facere._hash import iter_strings
 from facere._lock import OutputLock
 from facere._observed import Observed
 from facere._output import Chunk, Output
-from facere._schedule import Crew, Signals
-from facere._stores import (
-    Change,
-    SignatureError,
-    StoreError,
-    StoreSession,
-    fetch_signature_digest,
-)
+from facere._schedule import Crew
+from facere._signals import Signals
+from facere._stores import Signatures, StoreBatch, StoreError
 from facere._summary import Summary
-from facere._undeclared import ensure_audit_hook
+from facere._targets import Target, plan, resolve, take_batch, validate_task_args
 
 # How long an interrupt waits for the recipes whose commands it killed, before the invocation ends without them.
 _INTERRUPT_GRACE_S = 1.0
@@ -102,7 +97,7 @@ class _EndedError(Exception):
 class Invocation:
     """What the command line gives a build, and what the build's batches share.
 
-    `collect_cb` loads the project again, `take_lock_cb` takes the output directory's lock unless it is held, and `calc_jobs` returns how many recipes may execute at once. `reached` counts the rules and tasks reached so far, `built` holds each output this invocation built, with its rule and the hash it left, and `signatures` the digest of each virtual source's signature by engine key, or how its function failed, so each is taken at most once.
+    `collect_cb` loads the project again, `take_lock_cb` takes the output directory's lock unless it is held, and `calc_jobs` returns how many recipes may execute at once. `reached` counts the rules and tasks reached so far, and `built` holds each output this invocation built, with its rule and the hash it left.
     """
 
     __slots__ = (
@@ -147,7 +142,7 @@ class Invocation:
         self.task_args = task_args
         self.reached = 0
         self.built: dict[str, tuple[Definition, str]] = {}
-        self.signatures: dict[str, str | SignatureError] = {}
+        self.signatures = Signatures()
 
     @property
     def output(self) -> Output:
@@ -156,29 +151,18 @@ class Invocation:
         return self.context.output
 
 
-class _Target:
-    """Something to build: `text` as the command line gave it where `is_typed`, or else an output of a rule, or the name of a task, that was built by default when the invocation started."""
-
-    __slots__ = ("is_path", "is_typed", "text")
-
-    def __init__(self, text: str, is_typed: bool, is_path: bool) -> None:
-        self.text = text
-        self.is_typed = is_typed
-        self.is_path = is_path
-
-
 def build(invocation: Invocation, project: Project, targets: list[str]) -> None:
     """Build `targets` in order, or when it is empty the defaults, else every rule: each run of rules among them together, then the task that follows them, loading the project again after each task that more targets follow.
 
     A failure is printed as it happens and counted in the summary. Raises FacereError where a target or the arguments after `--` are in error, before anything executes, and KeyboardInterrupt on an interrupt, once every running command is killed.
     """
     context = invocation.context
-    pending = _plan(project, context.root, targets)
-    resolved = [found for target in pending for found in _resolve(project, context.root, target)]
-    _validate_task_args(resolved, invocation.task_args)
+    pending = plan(project, context.root, targets)
+    resolved = [found for target in pending for found in resolve(project, context.root, target)]
+    validate_task_args(resolved, invocation.task_args)
     ensure_audit_hook()
     while True:
-        rules, task, pending = _take_batch(project, context.root, pending)
+        rules, task, pending = take_batch(project, context.root, pending)
         builder = _Builder(invocation, project)
         can_continue = builder.build(rules, task, pending)
         if not (pending and can_continue):
@@ -189,60 +173,16 @@ def build(invocation: Invocation, project: Project, targets: list[str]) -> None:
         builder.validate_built_intact()
 
 
-def _validate_task_args(resolved: list[Definition], task_args: tuple[str, ...] | None) -> None:
-    """Raise unless `task_args`, the arguments after `--`, are None or empty, or a task among the `resolved` targets takes fac.Args to receive them."""
-    if not bool(task_args):
-        return
-    tasks = list(dict.fromkeys(definition for definition in resolved if definition.is_task))
-    if any(task.args_slot is not None for task in tasks):
-        return
-    if not tasks:
-        raise FacereError(
-            Diagnostic(
-                None,
-                "-- passes arguments to the tasks among the targets, which name none",
-            )
-        )
-    first, *others = tasks
-    raise FacereError(
-        Diagnostic(
-            first.location,
-            f"{first.label} takes no arguments, and -- passes some",
-            tuple(Note(task.location, f"{task.label} takes none either") for task in others),
-        )
-    )
-
-
 def _format_failure(failure: _RecipeFailure, start_dir: str) -> list[Chunk]:
-    """Return what a failure prints: what its recipe wrote, the failing command or exception with the command's captured stderr and stdout, then the line naming the rule or task."""
-    import subprocess
-
+    """Return what a failure prints: what its recipe wrote, the failing command or exception, then the line naming the rule or task."""
     chunks: list[Chunk] = list(failure.output)
     error = failure.error
-    if isinstance(error, subprocess.CalledProcessError | subprocess.TimeoutExpired):
-        if isinstance(error, subprocess.TimeoutExpired):
-            status = f"timed out after {error.timeout:g} seconds"
-        elif error.returncode < 0:
-            status = f"was killed by signal {-error.returncode}"
+    if error is not None:
+        command_failure = format_command_failure(error)
+        if command_failure is not None:
+            chunks.extend(command_failure)
         else:
-            status = f"exited with status {error.returncode}"
-        command = (
-            shlex.join(str(arg) for arg in error.cmd)
-            if isinstance(error.cmd, list | tuple)
-            else str(error.cmd)
-        )
-        chunks.append((True, f"fac: command {status}: {command}\n"))
-        shown: list[Chunk] = [(True, _to_bytes(error.stderr)), (False, _to_bytes(error.output))]
-        cwd = getattr(error, "cwd", None)
-        if isinstance(cwd, str) and any(data for _, data in shown):
-            shown = [
-                (True, f"{format_entering(cwd)}\n"),
-                *shown,
-                (True, f"{format_leaving(cwd)}\n"),
-            ]
-        chunks.extend(shown)
-    elif error is not None:
-        chunks.append((True, _format_exception(error)))
+            chunks.append((True, format_exception(error)))
     message = f"{failure.definition.label} failed" + (
         f": {failure.reason}" if failure.reason else ""
     )
@@ -255,86 +195,12 @@ def _format_store_failure(failure: StoreError, start_dir: str) -> list[Chunk]:
     """Return what a store's failure prints: the exception its method raised, if any, then the line naming the store, the method, and what happened."""
     chunks: list[Chunk] = []
     if failure.error is not None:
-        chunks.append((True, _format_exception(failure.error)))
+        chunks.append((True, format_exception(failure.error)))
     store = failure.store
     message = f"store {store.name} failed: its {failure.method} {failure.reason}"
     located = FacereError(Diagnostic(store.location, message))
     chunks.append((True, "".join(f"{line}\n" for line in format_error(located, start_dir))))
     return chunks
-
-
-def _plan(project: Project, root: str, targets: list[str]) -> list[_Target]:
-    """Return `targets` as typed, or the default ones, raising FacereError for each typed one that resolves to nothing."""
-    if not targets:
-        definitions = project.definitions
-        defaults = [definition for definition in definitions if definition.is_default]
-        chosen = defaults or [definition for definition in definitions if not definition.is_task]
-        return [
-            _Target(definition.name, False, False)
-            if definition.is_task
-            else _Target(definition.keys[0], False, True)
-            for definition in chosen
-        ]
-    planned = [_Target(target, True, "/" in target or "\\" in target) for target in targets]
-    unknown = [target.text for target in planned if not _resolve(project, root, target)]
-    if unknown:
-        listed = ", ".join(repr(target) for target in unknown)
-        names = ", ".join(sorted(project.by_name))
-        notes = (Note(None, f"names: {names}"),) if names else ()
-        raise FacereError(Diagnostic(None, f"unknown target {listed}", notes))
-    return planned
-
-
-def _resolve(project: Project, root: str, target: _Target) -> list[Definition]:
-    """Return the definitions `target` names in `project`, which are none where a default target is gone since the project was first loaded."""
-    if not target.is_typed:
-        if not target.is_path:
-            return [task for task in project.by_name.get(target.text, []) if task.is_task]
-        step = project.graph.producers.get(target.text)
-        return [] if step is None else [project.definitions[step]]
-    text = target.text.replace("\\", "/")
-    if text.endswith("]") and "[" in text:
-        found = _resolve_virtual(project, root, text)
-        # A path may end in brackets too, as a route directory such as `app/[slug]` does.
-        if found:
-            return found
-    if not target.is_path:
-        return project.by_name.get(target.text, [])
-    path = normalize(text, root)
-    step = project.graph.producers.get(path)
-    if step is not None:
-        return [project.definitions[step]]
-    return list(project.store_writers.get(calc_path_key(path), ()))
-
-
-def _resolve_virtual(project: Project, root: str, text: str) -> list[Definition]:
-    """Return the rule writing the virtual output that `text` shows, as `build/rows.txt[7]` or `page[about]` do."""
-    prefix, _, key = text[:-1].rpartition("[")
-    if "/" in prefix:
-        prefix = normalize(prefix, root)
-    virtual = project.virtual_targets.get(f"{prefix}[{key}]")
-    if virtual is None:
-        return []
-    return [project.definitions[project.graph.producers[virtual]]]
-
-
-def _take_batch(
-    project: Project, root: str, pending: list[_Target]
-) -> tuple[list[Definition], Definition | None, list[_Target]]:
-    """Return the rules the leading targets of `pending` name, the task that ends their run, if any, and the targets after it.
-
-    Raises FacereError for a typed target that resolves to nothing in `project`, as one may once a task changed what a fac.py defines.
-    """
-    typed = [target.text for target in pending if target.is_typed]
-    if typed:
-        _plan(project, root, typed)
-    rules: list[Definition] = []
-    for index, target in enumerate(pending):
-        for definition in _resolve(project, root, target):
-            if definition.is_task:
-                return rules, definition, pending[index + 1 :]
-            rules.append(definition)
-    return rules, None, []
 
 
 def _remove_shadowed(
@@ -367,32 +233,6 @@ def _find_shadowed(
     """Return the key of each record naming the file name of one of `new_paths`."""
     new_names = _calc_names(new_paths)
     return [key for key, record in records.items() if not new_names.isdisjoint(record.added_names)]
-
-
-def _find_within(paths: set[str], outputs: Iterable[str], dirs: Container[str]) -> set[str]:
-    """Return those of `paths` that are one of `outputs` or lie in one of them that is among `dirs`, the directories a session walked."""
-    exact = paths.intersection(outputs)
-    prefixes = tuple(f"{path}/" for path in exact if path in dirs)
-    if not prefixes:
-        return exact
-    return exact | {path for path in paths if path.startswith(prefixes)}
-
-
-def _to_bytes(data: bytes | str | None) -> bytes:
-    if data is None:
-        return b""
-    return data if isinstance(data, bytes) else data.encode("utf-8", "surrogateescape")
-
-
-def _format_exception(error: BaseException) -> str:
-    import traceback
-
-    package_dir = os.path.dirname(__file__)
-    report = traceback.TracebackException.from_exception(error)
-    report.stack = traceback.StackSummary.from_list(
-        [frame for frame in report.stack if os.path.dirname(frame.filename) != package_dir]
-    )
-    return "".join(report.format())
 
 
 class _Start:
@@ -445,14 +285,14 @@ class _Builder:
 
     A batch is one engine session over the state as the batch found it: the rules among consecutive targets, then the task that follows them. A task may change any file, so what follows it is another batch, checked afresh, as a second invocation would.
 
-    Every worker runs one loop: take the mutex, poll the engine, give the mutex back while hashing or executing, and take it again to answer. The mutex guards the engine and every table below it, and is never held across a read, a write, or a recipe. State writes take turns under a lock of their own.
+    Every worker runs one loop: take the mutex, poll the engine, give the mutex back while hashing or executing, and take it again to answer. The mutex guards the engine and every table below it but the store batch's, and is never held across a read, a write, or a recipe. State writes and flushes each take turns under a lock of their own.
     """
 
     def __init__(self, invocation: Invocation, project: Project) -> None:
         self.invocation = invocation
         self.context = context = invocation.context
         self.project = project
-        self.state_path = posixpath.join(context.state_dir, STATE_FILE_NAME)
+        self.state_path = context.state_path
         self.steps = {definition: step for step, definition in enumerate(project.definitions)}
         self.steps_by_key = {
             _state.calc_key(definition.keys): step
@@ -462,13 +302,8 @@ class _Builder:
         state = _state.load(self.state_path)
         self.output_keys = frozenset(project.producers_by_key)
         # A FileStore's path is an output of the rules writing to it, to the undeclared-path check.
-        self.store_paths = {
-            store.id: calc_path_key(store.path)
-            for store in project.stores.values()
-            if store.path is not None
-        }
-        self.recipe_output_keys = self.output_keys | frozenset(self.store_paths.values())
-        self.file_stores = {path: store for store, path in self.store_paths.items()}
+        self.store_paths = {store: path for path, store in project.file_stores.items()}
+        self.recipe_output_keys = self.output_keys | frozenset(project.file_stores)
         self.saved_declared = state.declared
         new_outputs = (
             self.output_keys - state.declared if state.declared is not None else frozenset()
@@ -487,17 +322,11 @@ class _Builder:
         except OSError as error:
             raise FacereError(Diagnostic(None, f"{error}")) from error
         self.moved = state.moved
-        self.cache = HashCache(state.hashes, time.time_ns())
-        self.sessions = self._start_sessions(state.stores)
-        # The values each rule that executed set through fac.write, until the batch ends.
-        self.written_values: dict[int, dict[str, tuple[object, str]]] = {}
-        # The rules whose values await a flush, each with its record's key, the record it saves once every store it writes to took its values, and the stores still to flush.
-        self.unflushed: dict[int, tuple[tuple[str, ...], _state.Record | None, frozenset[str]]] = {}
-        # The stores whose flush failed, whose rules stay unrecorded. Only a flush, under its lock, reads or changes it.
-        self.failed_stores: set[str] = set()
+        self.cache = HashCache(state.hashes)
+        self.stores = StoreBatch(
+            project.stores, project.virtuals, state.stores, self.cache, self._note_calling
+        )
         self._flush_lock = threading.Lock()
-        # The virtual sources whose signature failed and that a failure printed its exception for.
-        self._shown_unsigned: set[str] = set()
         self.producers = project.graph.producers
         self.crew = Crew(invocation.calc_jobs)
         self._mutex = threading.Lock()
@@ -538,7 +367,7 @@ class _Builder:
         self._load_traces()
 
     def build(
-        self, rules: list[Definition], task: Definition | None, pending: list[_Target]
+        self, rules: list[Definition], task: Definition | None, pending: list[Target]
     ) -> bool:
         """Bring `rules` up to date together, then execute `task`, if any, once the rules it inputs are too, and return whether the invocation may go on to the `pending` targets."""
         steps = [self.steps[rule] for rule in rules]
@@ -583,18 +412,6 @@ class _Builder:
             if observed is not None:
                 observed.save(self.state_path)
 
-    def _start_sessions(self, recorded: dict[str, _state.StoreRecord]) -> dict[str, StoreSession]:
-        """Return a session per store a rule declares a virtual output of, by store id, with its virtual outputs in definition order."""
-        entries: dict[str, dict[str, VirtualEntry]] = {store: {} for store in self.project.stores}
-        for key, entry in self.project.virtuals.items():
-            entries[entry.store][key] = entry
-        return {
-            store.id: StoreSession(
-                store, entries[store.id], recorded.get(store.id), self.cache, self._note_calling
-            )
-            for store in self.project.stores.values()
-        }
-
     def _note_calling(self, is_calling: bool) -> None:
         """Exempt the calling thread's recipe, if any, from the undeclared-path check while it calls a store's method."""
         recipe = self.context.find_rule_recipe()
@@ -602,63 +419,28 @@ class _Builder:
             recipe.is_calling_store = is_calling
 
     def _flush(self, stores: AbstractSet[str] | None = None) -> list[StoreError]:
-        """Write the values the finished rules set to `stores`, or to every store where None, store by store in definition order, then save the record of each rule once every store it writes to took its values, and what each store flushed holds. Return the failure of each store that failed, which leaves every rule writing to it unrecorded and out of the rules that succeeded."""
+        """Write the values the finished rules set to `stores`, or to every store where None, store by store in definition order, then save the record of each rule once every store it writes to took its values, unless a new file shadowed it meanwhile, and what each store flushed holds. Return the failure of each store that failed, which leaves every rule writing to it unrecorded and out of the rules that succeeded."""
         definitions = self.project.definitions
-        virtuals = self.project.virtuals
         with self._flush_lock:
-            due = []
-            changes: dict[str, list[Change]] = {}
+            flushed = self.stores.flush(stores)
             with self._mutex:
-                for step, (_, _, pending) in sorted(self.unflushed.items()):
-                    flushing = pending if stores is None else pending & stores
-                    if not flushing:
-                        continue
-                    due.append(step)
-                    written = self.written_values[step]
-                    for key in definitions[step].virtual_outputs:
-                        store = virtuals[key].store
-                        if store in flushing:
-                            changes.setdefault(store, []).append(Change(key, *written[key]))
-            if stores is not None and not changes:
-                return []
-            failures = []
-            for store, store_changes in changes.items():
-                try:
-                    self.sessions[store].flush(store_changes)
-                except StoreError as error:
-                    failures.append(error)
-                    self.failed_stores.add(store)
-            saved = []
-            with self._mutex:
-                for step in due:
-                    key, record, pending = self.unflushed[step]
-                    is_failed = not self.failed_stores.isdisjoint(
-                        virtuals[output].store for output in definitions[step].virtual_outputs
-                    )
-                    if is_failed:
-                        self.records.pop(key, None)
-                        self.succeeded.discard(step)
-                    left = pending - changes.keys()
-                    if left:
-                        self.unflushed[step] = (key, record, left)
-                        continue
-                    del self.unflushed[step]
-                    if not is_failed and record is not None:
-                        saved.append((key, record))
+                for step in flushed.failed:
+                    self.records.pop(_state.calc_key(definitions[step].keys), None)
+                    self.succeeded.discard(step)
+                saved = [
+                    (key, record)
+                    for key, record in flushed.records
+                    if self.records.get(key) is record
+                ]
             if not self.invocation.lock.is_held:
-                return failures
-            flushed = self.sessions.keys() if stores is None else changes.keys()
-            records = {}
-            for store in flushed:
-                record = self.sessions[store].build_record()
-                if store not in self.failed_stores and record is not None:
-                    records[store] = record
+                return flushed.failures
             with self._state_lock, contextlib.suppress(OSError):
                 for key, record in saved:
                     _state.save(self.state_path, key, record, self.cache.take_changes())
-                _state.remove_stores(self.state_path, [failure.store.id for failure in failures])
-                _state.save_stores(self.state_path, records)
-        return failures
+                failed_stores = [failure.store.id for failure in flushed.failures]
+                _state.remove_stores(self.state_path, failed_stores)
+                _state.save_stores(self.state_path, flushed.stores)
+        return flushed.failures
 
     def _observe_sources(self, steps: list[int], task: Definition | None) -> None:
         """Hash each input no rule outputs of `steps`, the rules they depend on, and `task`, then save what the cycle observed, so a watch stops this cycle on an edit to one before any rule reached it, as in its first cycle, which no earlier one tells what to poll."""
@@ -685,9 +467,7 @@ class _Builder:
             observed.save(self.state_path)
 
     def _add_observed(self, observed: Observed) -> None:
-        """Add to `observed` what the session saw, noting which paths lie in a declared output, then hash the files collection opened."""
-        files = self.cache.get_seen_files()
-        dirs = self.cache.get_listed()
+        """Add to `observed` what the session saw, leaving out the outputs of every rule not up to date."""
         with self._mutex:
             absent = set(self.absent)
             failed = [
@@ -695,13 +475,10 @@ class _Builder:
                 for step, verdict in self.engine.verdicts.items()
                 if verdict.reason is not Reason.CURRENT and step not in self.succeeded
             ]
-        paths = {*files, *dirs, *absent}
-        outputs = _find_within(paths, self.producers, dirs)
         failed_outputs = [
             output for step in failed for output in self.project.definitions[step].outputs
         ]
-        observed.add(files, dirs, absent, outputs, _find_within(outputs, failed_outputs, dirs))
-        observed.resolve_reads(self.cache)
+        observed.add_session(self.cache, absent, self.producers, failed_outputs)
 
     def validate_built_intact(self) -> None:
         """Fail the first output this invocation built whose content changed after its rule finished, which only an undeclared write explains. One that vanished passes, since the next invocation rebuilds it."""
@@ -739,15 +516,13 @@ class _Builder:
             self.crew.wait(lambda: time.monotonic() < deadline_s)
         self.invocation.output.end_hold()
 
-    def _plan_total(
-        self, steps: list[int], task: Definition | None, pending: list[_Target]
-    ) -> None:
+    def _plan_total(self, steps: list[int], task: Definition | None, pending: list[Target]) -> None:
         """Count what the invocation will have reached once the `pending` targets are built too, as far as the project now loaded tells."""
         root = self.context.root
         self.total = self.invocation.reached + len(self.engine.find_closure(steps))
         while task is not None:
             self.total += 1
-            rules, task, pending = _take_batch(self.project, root, pending)
+            rules, task, pending = take_batch(self.project, root, pending)
             later = [self.steps[rule] for rule in rules]
             if task is not None:
                 later.extend(self.project.graph.upstream[self.steps[task]])
@@ -772,14 +547,11 @@ class _Builder:
         """Bring `steps` up to date by answering the engine's events until it has none."""
         steps = list(steps)
         definitions = self.project.definitions
-        virtuals = self.project.virtuals
-        needed: dict[str, dict[str, None]] = {store: {} for store in self.sessions}
-        for step in sorted(self.engine.find_closure(steps)):
-            definition = definitions[step]
-            for key in (*definition.virtual_inputs, *definition.virtual_outputs):
-                needed[virtuals[key].store][key] = None
-        for store, keys in needed.items():
-            self.sessions[store].needed = list(keys)
+        self.stores.need(
+            key
+            for step in sorted(self.engine.find_closure(steps))
+            for key in (*definitions[step].virtual_inputs, *definitions[step].virtual_outputs)
+        )
         with self._mutex:
             self.engine.request(steps)
         try:
@@ -919,9 +691,9 @@ class _Builder:
 
     def _answer_failed(self, event: Failed) -> None:
         failure = self._build_missing_failure(event)
+        self.stores.remove_values(self.project.definitions[event.step].virtual_outputs)
         with self._mutex:
             self.finishing.pop(event.step, None)
-            self.written_values.pop(event.step, None)
             self._notify()
         self._fail(failure)
 
@@ -947,7 +719,10 @@ class _Builder:
             digests[path] = None if hashed is None else hashed.digest
         absent = [path for path, digest in digests.items() if digest is None]
         digests.update(self._observe_virtual([key for key in keys if key in virtuals]))
-        digests.update(self._sign([key for key in keys if key in sources]))
+        signatures = self.invocation.signatures
+        digests.update(
+            (key, signatures.fetch_digest(key, sources[key])) for key in keys if key in sources
+        )
         shadowed: list[tuple[str, ...]] = []
         with self._mutex:
             if self.context.observed is not None:
@@ -965,7 +740,7 @@ class _Builder:
 
     def _flush_file_stores(self, paths: Iterable[str]) -> None:
         """Flush each FileStore whose file is among `paths`, which a rule reading the whole file inputs, so its hash holds every value written to it. Raises StoreError."""
-        file_stores = self.file_stores
+        file_stores = self.project.file_stores
         if not file_stores:
             return
         keys = {calc_path_key(path) for path in paths}
@@ -974,46 +749,11 @@ class _Builder:
             if failures:
                 raise failures[0]
 
-    def _sign(self, keys: list[str]) -> dict[str, str | None]:
-        """Return the digest of each virtual source of `keys`: its signature as this invocation first took it, or None where its function failed, which fails every rule inputting it."""
-        signatures = self.invocation.signatures
-        digests: dict[str, str | None] = {}
-        for key in keys:
-            with self._mutex:
-                signed = signatures.get(key)
-            if signed is None:
-                try:
-                    signed = fetch_signature_digest(self.project.sources[key])
-                except SignatureError as error:
-                    signed = error
-                with self._mutex:
-                    signatures[key] = signed
-            digests[key] = signed if isinstance(signed, str) else None
-        return digests
-
     def _observe_virtual(self, keys: list[str]) -> dict[str, str | None]:
-        """Return the digest of each virtual output of `keys`: as its rule's recipe set it where that rule executed in this batch, else as its store holds it. Raises StoreError."""
-        digests: dict[str, str | None] = {}
-        by_store: dict[str, list[str]] = {}
+        """Return the digest of each virtual output of `keys`: as its rule's recipe set it where that rule awaits its Built, else as its store holds it. Raises StoreError."""
         with self._mutex:
-            for key in keys:
-                step = self.producers[key]
-                if step in self.finishing:
-                    written = self.written_values.get(step, {})
-                    digests[key] = written[key][1] if key in written else None
-                else:
-                    by_store.setdefault(self.project.virtuals[key].store, []).append(key)
-        for store, store_keys in by_store.items():
-            digests.update(self.sessions[store].fetch_digests(store_keys))
-        return digests
-
-    def _read_virtual(self, key: str) -> object:
-        """Return the value of the virtual output `key`, which a recipe reads: as its rule's recipe set it in this batch, else as its store holds it."""
-        with self._mutex:
-            written = self.written_values.get(self.producers[key], {})
-        if key in written:
-            return written[key][0]
-        return self.sessions[self.project.virtuals[key].store].fetch_value(key)
+            finishing = {key for key in keys if self.producers[key] in self.finishing}
+        return self.stores.fetch_digests(keys, finishing)
 
     def _forget_shadowed(self, new_files: list[str]) -> list[tuple[str, ...]]:
         """Forget at once each record a file new in a directory output shadows, and return their keys, to forget in the saved state too. A rule executing now is judged against the names as it is recorded."""
@@ -1053,8 +793,7 @@ class _Builder:
                 self.engine.finish(step, Status.FAILED)
             else:
                 self.finishing[step] = _Finished(recipe, moved, start.shadow_mark)
-                if recipe.values:
-                    self.written_values[step] = recipe.values
+                self.stores.add_values(recipe.values)
                 status = Status.UNSETTLED if moved else Status.OK
                 self.engine.finish(step, status, sorted(recipe.reported))
             self._notify()
@@ -1108,9 +847,7 @@ class _Builder:
                 self._leave_unrecorded(step, rule, key, moved)
             if rule.virtual_outputs:
                 # Its record waits for its values to reach their stores.
-                virtuals = self.project.virtuals
-                stores = frozenset(virtuals[output].store for output in rule.virtual_outputs)
-                self.unflushed[step] = (key, record, stores)
+                self.stores.hold(step, rule.virtual_outputs, key, record)
             self._notify()
         if record is not None and rule.virtual_outputs:
             return
@@ -1139,32 +876,24 @@ class _Builder:
         if event.missing is Missing.FOUND:
             reason = f"its recipe reported reading {event.key}, which it then removed"
             return _RecipeFailure(rule, reason=reason)
-        with self._mutex:
-            written = self.written_values.get(event.step, {})
-        missing = [
-            output for output in _state.calc_key(rule.outputs) if self.cache.fetch(output) is None
-        ]
-        missing.extend(self._show(key) for key in rule.virtual_outputs if key not in written)
-        reason = (
-            f"its recipe succeeded without writing {', '.join(missing or [self._show(event.key)])}"
+        missing = [output for output in sorted(rule.outputs) if self.cache.fetch(output) is None]
+        missing.extend(
+            self.project.show(key)
+            for key in rule.virtual_outputs
+            if not self.stores.is_written(key)
         )
+        reason = f"its recipe succeeded without writing {', '.join(missing or [self.project.show(event.key)])}"
         return _RecipeFailure(rule, reason=reason)
 
     def _build_input_failure(self, rule: Definition, key: str) -> _RecipeFailure:
         """Return the failure of `rule`, whose input `key` has nothing there, or is a virtual source whose signature failed, whose exception only the first rule it fails prints."""
-        with self._mutex:
-            signed = self.invocation.signatures.get(key)
-            if not isinstance(signed, SignatureError):
-                return _RecipeFailure(rule, reason=f"its input {self._show(key)} is missing")
-            is_shown = key in self._shown_unsigned
-            self._shown_unsigned.add(key)
-        reason = f"the signature of its input {self._show(key)} {signed.reason}"
-        return _RecipeFailure(rule, error=None if is_shown else signed.error, reason=reason)
-
-    def _show(self, key: str) -> str:
-        """Return how messages show the engine key `key`: a path as it is, a virtual output as its store or rule and key, and a virtual source as its key."""
-        entry = self.project.virtuals.get(key) or self.project.sources.get(key)
-        return key if entry is None else entry.text
+        signatures = self.invocation.signatures
+        failure = signatures.find_failure(key)
+        if failure is None:
+            return _RecipeFailure(rule, reason=f"its input {self.project.show(key)} is missing")
+        reason = f"the signature of its input {self.project.show(key)} {failure.reason}"
+        error = failure.error if signatures.add_shown(key) else None
+        return _RecipeFailure(rule, error=error, reason=reason)
 
     def _fail(self, failure: _RecipeFailure, running_step: int | None = None) -> None:
         """Print `failure` and count it, telling the engine where the rule at `running_step` was executing."""
@@ -1320,7 +1049,7 @@ class _Builder:
             output_keys=self.recipe_output_keys,
             virtual_inputs={virtual: key for key, virtual in definition.virtual_inputs.items()},
             virtual_outputs={virtual: key for key, virtual in definition.virtual_outputs.items()},
-            read_virtual_cb=self._read_virtual,
+            read_virtual_cb=self.stores.read,
         )
 
     def _execute(self, definition: Definition, task_args: tuple[str, ...] | None = None) -> Recipe:

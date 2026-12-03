@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from ..helpers import Fac, edit
+from ..helpers import Fac, edit, state_dir
 
 EXECUTED_ONE = "Finished in <elapsed>. Executed 1 rule.\n"
 UP_TO_DATE_ONE = "Finished in <elapsed>. No work to do. 1 output up to date.\n"
@@ -55,7 +55,7 @@ def test_a_reported_file_deleted_later_makes_the_rule_stale_rather_than_failing(
 @pytest.mark.project("report")
 def test_losing_the_state_costs_a_rebuild(root: Path, fac: Fac) -> None:
     fac()
-    shutil.rmtree(root / "build" / ".fac")
+    shutil.rmtree(state_dir(root / "build"))
 
     assert fac().err == EXECUTED_ONE
 

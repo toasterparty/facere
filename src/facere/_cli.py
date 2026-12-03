@@ -2,21 +2,17 @@
 
 import argparse
 import contextlib
-import importlib
 import os
-import posixpath
 import sys
 import time
-import types
-from collections.abc import Generator
 
-from facere import _build, _bytecode, _collect
+from facere import _build, _collect
 from facere._command import Commands
 from facere._context import (
-    STATE_DIR_NAME,
-    STATE_FILE_NAME,
+    FAC_PY_NAME,
     Context,
     activate,
+    calc_state_path,
     normalize,
 )
 from facere._diagnostics import (
@@ -30,13 +26,13 @@ from facere._diagnostics import (
     print_error,
     print_warning,
 )
-from facere._lock import LockTimeoutError, OutputLock, describe_wait
+from facere._load import enter_root
+from facere._lock import LockTimeoutError, OutputLock
 from facere._observed import Observed, calc_watch_key
 from facere._output import Output, capture_recipes
-from facere._schedule import Signals, enable_interrupts, watch_signals
+from facere._signals import Signals, enable_interrupts, watch_signals
 from facere._status import pin_status
 from facere._summary import Outcome, Summary, format_summary
-from facere._undeclared import ensure_audit_hook
 from facere._version import VERSION
 
 _HELP_EPILOG = """\
@@ -154,10 +150,10 @@ def console_main() -> int:
 
 
 def _watch(options: argparse.Namespace, args: list[str], task_args: tuple[str, ...] | None) -> int:
-    """Watch the targets, each cycle running fac on `args`, the arguments before any `--`, less --watch, then `--` and `task_args`."""
+    """Watch the targets, each cycle running fac --watched on `args`, the arguments before any `--`, less --watch, then `--` and `task_args`."""
     root = _resolve_root(options.directory) if options.directory is not None else os.getcwd()
-    state_path = os.path.join(root, normalize(options.out, root), STATE_DIR_NAME, STATE_FILE_NAME)
-    cycle_args = [arg for arg in args if arg != "--watch"]
+    state_path = os.path.join(root, calc_state_path(normalize(options.out, root)))
+    cycle_args = ["--watched", *(arg for arg in args if arg != "--watch")]
     if task_args is not None:
         cycle_args.extend(["--", *task_args])
     # Imported here, since it imports subprocess, which a build that runs no command never needs.
@@ -254,7 +250,7 @@ def _run(
     summary: Summary,
     signals: Signals,
 ) -> None:
-    fac_py = os.path.join(root, "fac.py")
+    fac_py = os.path.join(root, FAC_PY_NAME)
     if not os.path.isfile(fac_py):
         raise FacereError(_build_missing_root_error(root, start_dir))
     out_dir = normalize(options.out, root)
@@ -277,37 +273,19 @@ def _run(
         window_size=_try_fetch_window_size(),
         observed=Observed(options.targets) if options.watched else None,
     )
-    lock = OutputLock(out_dir, os.path.join(root, context.state_dir))
+    lock = OutputLock(root, out_dir)
 
     def take_lock() -> None:
         if not lock.is_held:
             lock.take(
                 options.lock_timeout,
-                lambda holder: print(
-                    f"fac: note: {describe_wait(holder, out_dir)}", file=sys.stderr, flush=True
-                ),
+                lambda line: print(f"fac: note: {line}", file=sys.stderr, flush=True),
             )
 
-    pycache_prefix = os.path.abspath(os.path.join(root, context.state_dir, "pycache"))
-    with _enter_root(root, pycache_prefix) as saved_modules, activate(context):
-        has_collected = False
+    with enter_root(context) as loader, activate(context):
 
         def collect() -> _collect.Project:
-            nonlocal has_collected
-            if has_collected:
-                context.forget_collection()
-                _forget_modules(root, saved_modules)
-                importlib.invalidate_caches()
-            has_collected = True
-            _bytecode.ensure_checked(root)
-            if context.observed is None:
-                return _collect.collect(context)
-            ensure_audit_hook()
-            try:
-                return _collect.collect(context)
-            except FacereError:
-                context.observed.is_extending = True
-                raise
+            return _collect.collect(context, loader)
 
         try:
             take_lock()
@@ -332,9 +310,8 @@ def _run(
                 _build.build(invocation, project, options.targets)
         finally:
             if context.observed is not None and lock.is_held:
-                state_path = posixpath.join(context.state_dir, STATE_FILE_NAME)
                 with contextlib.suppress(OSError):
-                    context.observed.save(state_path)
+                    context.observed.save(context.state_path)
             lock.give()
 
 
@@ -370,27 +347,6 @@ def _resolve_root(directory: str) -> str:
     return os.path.realpath(directory)
 
 
-@contextlib.contextmanager
-def _enter_root(root: str, pycache_prefix: str) -> Generator[dict[str, types.ModuleType]]:
-    """Run from `root`, importable and caching bytecode under `pycache_prefix`, then restore the interpreter and forget the modules imported from `root`. Yields the modules imported before, which loading the project again keeps."""
-    start_dir = os.getcwd()
-    saved_path = list(sys.path)
-    saved_prefix = sys.pycache_prefix
-    saved_modules = dict(sys.modules)
-    try:
-        os.chdir(root)
-        sys.path.append(root)
-        # The import system caches directory listings, which a coarse mtime may leave stale across in-process invocations.
-        importlib.invalidate_caches()
-        sys.pycache_prefix = pycache_prefix
-        yield saved_modules
-    finally:
-        os.chdir(start_dir)
-        sys.path[:] = saved_path
-        sys.pycache_prefix = saved_prefix
-        _forget_modules(root, saved_modules)
-
-
 def _build_missing_root_error(root: str, start_dir: str) -> Diagnostic:
     where = "the working directory" if root == start_dir else format_path(root, start_dir)
     message = f"no fac.py in {where}"
@@ -408,15 +364,5 @@ def _find_ancestor_with_fac_py(directory: str) -> str | None:
         if parent == directory:
             return None
         directory = parent
-        if os.path.isfile(os.path.join(directory, "fac.py")):
+        if os.path.isfile(os.path.join(directory, FAC_PY_NAME)):
             return directory
-
-
-def _forget_modules(root: str, saved_modules: dict[str, types.ModuleType]) -> None:
-    for name, module in list(sys.modules.items()):
-        if name in saved_modules:
-            continue
-        if name == _collect.MODULE_NAME or _collect.is_from_root(root, module):
-            del sys.modules[name]
-    if _collect.MODULE_NAME in saved_modules:
-        sys.modules[_collect.MODULE_NAME] = saved_modules[_collect.MODULE_NAME]

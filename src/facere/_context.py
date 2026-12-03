@@ -15,8 +15,10 @@ if TYPE_CHECKING:
     from facere._observed import Observed
     from facere._output import Output
 
+FAC_PY_NAME = "fac.py"
 STATE_DIR_NAME = ".fac"
-STATE_FILE_NAME = "state.db"
+_STATE_FILE_NAME = "state.db"
+_PYCACHE_DIR_NAME = "pycache"
 
 
 class Kind(enum.Enum):
@@ -108,6 +110,42 @@ class Recipe:
     def shares_streams(self) -> bool:
         return self.is_task or self.terminal_hold is not None
 
+    def report(self, path: str) -> None:
+        """Keep `path`, as normalize returns it, as an input the recipe reported."""
+        self.reported.add(path)
+        self.reported_keys.add(calc_path_key(path))
+
+    def report_name(self, path: str) -> None:
+        """Keep the file name of `path`, a path the recipe reported, whether or not `path` itself is kept."""
+        self.reported_names.add(calc_path_key(posixpath.basename(path)))
+
+    def take_output(self) -> list[tuple[bool, bytes | str]]:
+        """Return what the recipe wrote so far, and forget it."""
+        output = list(self.output)
+        self.output.clear()
+        return output
+
+
+class Settings:
+    """What fac.env, fac.epoch, and fac.console set while the fac.py loaded, each with where the first call setting it was: `env` and `env_locations` by variable, `epoch` else 0, and `console`, the default for rules' commands, else AFTER."""
+
+    __slots__ = (
+        "console",
+        "console_location",
+        "env",
+        "env_locations",
+        "epoch",
+        "epoch_location",
+    )
+
+    def __init__(self) -> None:
+        self.env: dict[str, str | None] = {}
+        self.env_locations: dict[str, Location] = {}
+        self.epoch = 0
+        self.epoch_location: Location | None = None
+        self.console = Console.AFTER
+        self.console_location: Location | None = None
+
 
 class _Threads(threading.local):
     """The recipe each thread executes, so rules executing at once never read one another's."""
@@ -119,7 +157,7 @@ class _Threads(threading.local):
 class Context:
     """What one invocation shares.
 
-    `is_loading` holds while a fac.py loads. `epoch` is what fac.epoch set, called at `epoch_location`, else 0 and None. `task` is the task executing, which executes alone, so any thread without a recipe of its own acts for it. `console` is the default fac.console set for rules' commands, called at `console_location`, else AFTER and None. `has_terminal` says whether Facere's stdin and stderr are both terminals, so a rule's command may run `LIVE`. `window_size` is the terminal's rows and columns where Facere's stderr is a terminal a rule's command may be given one like, else None. `output` is Facere's own streams while a build runs. `give_lock_cb` gives the output directory's lock on a task's request. `observed` gathers what the invocation observed where it is a cycle of a watch, else None.
+    `is_loading` holds while a fac.py loads. `task` is the task executing, which executes alone, so any thread without a recipe of its own acts for it. `has_terminal` says whether Facere's stdin and stderr are both terminals, so a rule's command may run `LIVE`. `window_size` is the terminal's rows and columns where Facere's stderr is a terminal a rule's command may be given one like, else None. `output` is Facere's own streams while a build runs. `give_lock_cb` gives the output directory's lock on a task's request. `observed` gathers what the invocation observed where it is a cycle of a watch, else None.
     """
 
     root: str
@@ -130,12 +168,7 @@ class Context:
     has_terminal: bool
     commands: "Commands"
     declarations: list[Declaration] = field(default_factory=list)
-    env: dict[str, str | None] = field(default_factory=dict)
-    env_locations: dict[str, Location] = field(default_factory=dict)
-    epoch: int = 0
-    epoch_location: Location | None = None
-    console: Console = Console.AFTER
-    console_location: Location | None = None
+    settings: Settings = field(default_factory=Settings)
     is_loading: bool = False
     task: Recipe | None = None
     window_size: tuple[int, int] | None = None
@@ -150,7 +183,16 @@ class Context:
 
     @property
     def state_dir(self) -> str:
-        return posixpath.normpath(posixpath.join(self.out_dir, STATE_DIR_NAME))
+        return calc_state_dir(self.out_dir)
+
+    @property
+    def state_path(self) -> str:
+        return calc_state_path(self.out_dir)
+
+    @property
+    def pycache_dir(self) -> str:
+        """The directory the bytecode of the project's own modules is cached under, relative to the root."""
+        return posixpath.join(self.state_dir, _PYCACHE_DIR_NAME)
 
     def find_rule_recipe(self) -> Recipe | None:
         """Return the rule's recipe the calling thread executes, or None."""
@@ -160,7 +202,23 @@ class Context:
         """Return the recipe the calling thread acts for: its own, or else the executing task's."""
         return self._threads.recipe or self.task
 
-    def find_starters(self) -> list[Recipe]:
+    def get_rule_recipe(self, caller: str) -> Recipe:
+        """Return the rule's recipe the calling thread executes, else note the misuse and raise RuntimeError, for `caller`, which works only there."""
+        recipe = self._threads.recipe
+        if recipe is None:
+            self.note_misuse(caller)
+            raise RuntimeError(
+                f"{caller} works only in the recipe of a rule, on the recipe's own thread, since a task records nothing"
+            )
+        return recipe
+
+    def note_misuse(self, caller: str) -> None:
+        """Fail the rule whose recipe started the calling thread, if one did, for calling `caller`, which only a recipe's own thread may, so the rule fails though its recipe never sees what the call raised."""
+        for starter in self._find_starters():
+            if starter.misuse is None:
+                starter.misuse = f"a thread its recipe started called {caller}, which in a rule works only on the recipe's own thread"
+
+    def _find_starters(self) -> list[Recipe]:
         """Return the rule's recipe that started the calling thread, itself or through a thread it started. Before Python 3.12, which tells no thread's start, return every rule's recipe executing, since any of them may have."""
         with self._starters_lock:
             if sys.version_info < (3, 12):
@@ -200,12 +258,7 @@ class Context:
     def forget_collection(self) -> None:
         """Drop what loading the fac.py declared, before loading it again."""
         self.declarations.clear()
-        self.env.clear()
-        self.env_locations.clear()
-        self.epoch = 0
-        self.epoch_location = None
-        self.console = Console.AFTER
-        self.console_location = None
+        self.settings = Settings()
 
 
 _current: Context | None = None
@@ -232,9 +285,52 @@ def activate(context: Context) -> Generator[None]:
         _current = previous
 
 
+def calc_state_path(out_dir: str) -> str:
+    """Return the path of the state of the output directory `out_dir`, both relative to the root."""
+    return posixpath.join(calc_state_dir(out_dir), _STATE_FILE_NAME)
+
+
+def calc_state_dir(out_dir: str) -> str:
+    """Return the directory holding the state of the output directory `out_dir`, both relative to the root."""
+    return posixpath.normpath(posixpath.join(out_dir, STATE_DIR_NAME))
+
+
+def holds_state(directory: str) -> bool:
+    """Say whether `directory` holds Facere's state, as each output directory a build used does."""
+    return os.path.isfile(os.path.join(directory, STATE_DIR_NAME, _STATE_FILE_NAME))
+
+
 def is_under_root(path: str, root: str) -> bool:
     """Say whether the filesystem path `path` lies inside `root`, compared lexically, without resolving links or case."""
     return os.path.abspath(path).startswith(os.path.join(root, ""))
+
+
+def is_outside_root(path: str) -> bool:
+    """Say whether `path`, as normalize returns it, lies outside the root, compared lexically."""
+    return os.path.isabs(path) or path == ".." or path.startswith("../")
+
+
+def find_project_path(root: str, out_dir: str, path: str) -> str | None:
+    """Return the filesystem path `path` as normalize returns it, where it lies under `root` and outside the output directory `out_dir`, else None. Hidden paths are left to the caller, which tells hidden files from hidden directories as it needs."""
+    if not is_under_root(path, root):
+        return None
+    relative = normalize(path, root)
+    return None if is_within(relative, out_dir) else relative
+
+
+def is_hidden_name(name: str) -> bool:
+    """Say whether the file or directory `name` is hidden, as a virtual environment's directory is."""
+    return name.startswith(".")
+
+
+def is_hidden(path: str) -> bool:
+    """Say whether `path`, as normalize returns it, names a hidden file or directory or lies in a hidden directory."""
+    return any(is_hidden_name(part) and part not in (".", "..") for part in path.split("/"))
+
+
+def is_in_hidden_dir(path: str) -> bool:
+    """Say whether `path`, as normalize returns it, lies in a hidden directory."""
+    return any(is_hidden_name(part) for part in path.split("/")[:-1])
 
 
 def is_within(path: str, directory: str) -> bool:
@@ -255,11 +351,6 @@ def iter_self_and_parents(path: str) -> Iterator[str]:
         if parent == path:
             return
         path = parent
-
-
-def holds_state(directory: str) -> bool:
-    """Say whether `directory` holds Facere's state, as each output directory a build used does."""
-    return os.path.isfile(os.path.join(directory, STATE_DIR_NAME, STATE_FILE_NAME))
 
 
 def is_within_any(key: str, directories: Container[str]) -> bool:

@@ -11,10 +11,10 @@
 
 ## Mutants
 
-`tools/oracle-mutants.py` swaps one exact string in `src/facere/` at a time for a staleness bug, runs the oracle against it, and reports each mutant as caught, missed, or unmatched. Rerun it after changing the family or what the machine expects, and update a mutant reported unmatched to the code as it now reads:
+`test/oracle/oracle-mutants.py` swaps one exact string in `src/facere/` at a time for a staleness bug, runs the oracle against it, and reports each mutant as caught, missed, or unmatched. Rerun it after changing the family or what the machine expects, and update a mutant reported unmatched to the code as it now reads:
 
 ```sh
-uv run tools/oracle-mutants.py --basetemp /tmp/facere-oracle-mutants --examples 300
+uv run test/oracle/oracle-mutants.py --basetemp /tmp/facere-oracle-mutants --examples 300
 ```
 
 - A mutant the family rarely exercises can pass 100 examples unnoticed, so rerun a miss with more examples before reading it as a hole.

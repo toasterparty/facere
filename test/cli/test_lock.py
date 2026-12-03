@@ -7,14 +7,15 @@ from pathlib import Path
 
 import pytest
 
+from facere._diagnostics import FacereError
 from facere._lock import OutputLock
 
-from ..helpers import mask_elapsed, run_fac, start_fac, wait_for
+from ..helpers import mask_elapsed, run_fac, start_fac, state_dir, wait_for
 
 
 def _read_holder(root: Path) -> int:
     """Return the PID the holding invocation wrote, which on Windows is not that of the process `start_fac` started, since a uv environment's python.exe is a launcher running the interpreter as its child."""
-    return int((root / "build" / ".fac" / "lock.pid").read_text())
+    return int((state_dir(root / "build") / "lock.pid").read_text())
 
 
 @pytest.mark.project("hold")
@@ -71,9 +72,9 @@ def test_lock_whose_holder_was_killed_is_taken_by_the_next_invocation(root: Path
     kernel32.OpenMutexW.restype = wintypes.HANDLE
     first = start_fac(root)
     wait_for(root / "build" / "holding")
-    key = OutputLock("build", str(root / "build" / ".fac"))._key
+    name = OutputLock(str(root), "build").name
     # A second handle keeps the mutex alive once its holder dies, as a waiter's does, so the next invocation finds it abandoned.
-    mutex = kernel32.OpenMutexW(synchronize, False, f"Local\\facere-{key}")
+    mutex = kernel32.OpenMutexW(synchronize, False, name)
     assert mutex, ctypes.get_last_error()
     try:
         first.kill()
@@ -170,7 +171,23 @@ def test_lock_is_kept_where_an_output_changed_after_its_rule_finished(root: Path
 def test_invocation_removes_the_file_naming_it_as_the_lock_holder(root: Path) -> None:
     assert run_fac(root, "quick").status == 0
 
-    assert not (root / "build" / ".fac" / "lock.pid").exists()
+    assert not (state_dir(root / "build") / "lock.pid").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="making a symbolic link needs a privilege")
+def test_output_directory_reached_through_a_link_is_locked_as_one(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    (root / "build").mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(root)
+    held = OutputLock(str(root), "build")
+    held.take(None, lambda line: None)
+    try:
+        # This process holds it, so the second take fails at once rather than wait for itself.
+        with pytest.raises(FacereError):
+            OutputLock(str(link), "build").take(0, lambda line: None)
+    finally:
+        held.give()
 
 
 _TAKE_WITHOUT_PROC = """
@@ -189,7 +206,7 @@ def open_without_proc(path, *args, **kwargs):
 
 lock.open = open_without_proc
 try:
-    lock.OutputLock("build", sys.argv[1]).take(5, lambda holder: None)
+    lock.OutputLock(sys.argv[1], "build").take(5, lambda line: None)
 except FacereError as error:
     print(error.diagnostics[0].message)
 """
@@ -200,13 +217,12 @@ def test_ancestor_holding_the_lock_is_found_on_a_system_without_proc(tmp_path: P
     grandparent = os.getppid()
     if grandparent <= 1:
         pytest.skip("this process has no ancestor above its parent")
-    state_dir = tmp_path / "build" / ".fac"
-    held = OutputLock("build", str(state_dir))
-    held.take(None, lambda holder: None)
-    (state_dir / "lock.pid").write_text(str(grandparent))
+    held = OutputLock(str(tmp_path), "build")
+    held.take(None, lambda line: None)
+    (state_dir(tmp_path / "build") / "lock.pid").write_text(str(grandparent))
     try:
         result = subprocess.run(
-            [sys.executable, "-c", _TAKE_WITHOUT_PROC, str(state_dir)],
+            [sys.executable, "-c", _TAKE_WITHOUT_PROC, str(tmp_path)],
             capture_output=True,
             text=True,
             timeout=30,

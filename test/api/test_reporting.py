@@ -75,6 +75,25 @@ def test_failed_command_leads_with_the_command_and_its_output_then_names_the_rul
     ]
 
 
+@pytest.mark.project("echo")
+def test_failed_command_given_a_directory_frames_its_output_with_that_directory(
+    root: Path, fac: Fac
+) -> None:
+    result = fac("-q", "failing_echo_in_root")
+
+    assert result.status == 1
+    assert result.out == "out\n"
+    lines = result.err.splitlines()
+    assert lines[0].startswith("fac: command exited with status 3: ")
+    assert lines[1:] == [
+        f"fac: Entering directory '{root}'",
+        "err",
+        f"fac: Leaving directory '{root}'",
+        "fac.py:24:2: error: rule 'failing_echo_in_root' (build/root.txt) failed",
+        "Failed after <elapsed>.",
+    ]
+
+
 @pytest.mark.project("assertion")
 def test_failed_recipe_prints_its_traceback_then_names_the_rule(fac: Fac) -> None:
     result = fac()

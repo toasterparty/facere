@@ -10,13 +10,11 @@ import pytest
 
 import facere
 
-from .helpers import REPO, load_module
+from .helpers import REPO, is_target_definition, load_module
 
 pytestmark = pytest.mark.skipif(
     not (REPO / ".github").is_dir(), reason="an sdist holds no repository config"
 )
-
-_TARGET_DECORATORS = {"fac.rule", "fac.task"}
 
 
 def _read(path: str) -> str:
@@ -24,19 +22,22 @@ def _read(path: str) -> str:
 
 
 def _find_root_targets() -> set[str]:
-    def is_target(decorator: ast.expr) -> bool:
-        callee = decorator.func if isinstance(decorator, ast.Call) else decorator
-        return ast.unparse(callee) in _TARGET_DECORATORS
-
     return {
         node.name.rstrip("_")
         for node in ast.parse(_read("fac.py")).body
-        if isinstance(node, ast.FunctionDef) and any(map(is_target, node.decorator_list))
+        if isinstance(node, ast.FunctionDef) and is_target_definition(node)
     }
 
 
 def _read_pyproject() -> dict[str, Any]:
     return tomllib.loads(_read("pyproject.toml"))
+
+
+def _find_planned_examples() -> set[str]:
+    """Return the examples `doc/examples/README.md` marks planned, which hold no running project yet."""
+    return set(
+        re.findall(r"\[`([\w-]+)/`\]\(.*\) \*\(planned\)\*", _read("doc/examples/README.md"))
+    )
 
 
 def test_ci_covers_the_oldest_python_and_the_one_development_uses() -> None:
@@ -90,21 +91,19 @@ def test_ruff_and_ty_skip_exactly_the_planned_examples() -> None:
     pyproject = _read_pyproject()
     ruff_skips = set(pyproject["tool"]["ruff"]["extend-exclude"])
     ty_skips = set(pyproject["tool"]["ty"]["src"]["exclude"])
-    planned = re.findall(r"\[`([\w-]+)/`\]\(.*\) \*\(planned\)\*", _read("doc/examples/README.md"))
 
     assert ruff_skips == ty_skips
-    assert {skip.split("/")[2] for skip in ruff_skips} == set(planned)
+    assert {skip.split("/")[2] for skip in ruff_skips} == _find_planned_examples()
 
 
 def test_only_planned_examples_keep_a_readme() -> None:
-    planned = re.findall(r"\[`([\w-]+)/`\]\(.*\) \*\(planned\)\*", _read("doc/examples/README.md"))
     readmes = {path.parent.name for path in (REPO / "doc" / "examples").glob("*/README.md")}
 
-    assert readmes == set(planned)
+    assert readmes == _find_planned_examples()
 
 
 def test_every_public_name_but_main_appears_in_a_running_example() -> None:
-    planned = re.findall(r"\[`([\w-]+)/`\]\(.*\) \*\(planned\)\*", _read("doc/examples/README.md"))
+    planned = _find_planned_examples()
     used: set[str] = set()
     for path in sorted((REPO / "doc" / "examples").glob("*/fac.py")):
         if path.parent.name not in planned:

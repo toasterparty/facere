@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, TypeVar
 
 from facere._context import Location
 
+_PACKAGE_DIR = os.path.dirname(__file__)
+
 if TYPE_CHECKING:
     from typing_extensions import override
 else:
@@ -101,17 +103,27 @@ def format_path(path: str, start_dir: str) -> str:
 
 def find_caller_locations(fac_py: str | None) -> tuple[Location, Location]:
     """Return where the innermost frame executing `fac_py` stands, else the caller of Facere's public function, paired with where that caller stands."""
-    package_dir = os.path.dirname(__file__)
     frame = sys._getframe(1)
     caller = None
     while frame is not None:
-        if caller is None and os.path.dirname(frame.f_code.co_filename) != package_dir:
+        if caller is None and os.path.dirname(frame.f_code.co_filename) != _PACKAGE_DIR:
             caller = frame
         if frame.f_code.co_filename == fac_py:
             break
         frame = frame.f_back
     assert caller is not None
     return _to_location(frame or caller), _to_location(caller)
+
+
+def format_exception(error: BaseException) -> str:
+    """Return the traceback of `error` less the frames of Facere's own code."""
+    import traceback
+
+    report = traceback.TracebackException.from_exception(error)
+    report.stack = traceback.StackSummary.from_list(
+        [frame for frame in report.stack if os.path.dirname(frame.filename) != _PACKAGE_DIR]
+    )
+    return "".join(report.format())
 
 
 def _to_location(frame: types.FrameType) -> Location:

@@ -6,6 +6,8 @@ import os
 import warnings
 from collections.abc import Iterator
 
+from facere._context import FAC_PY_NAME, is_hidden_name
+
 _CHECKED_HASH_FLAGS = 0b11
 
 
@@ -14,7 +16,7 @@ def ensure_checked(root: str) -> None:
 
     Python trusts its default bytecode file on a source of the recorded size and whole-second mtime, so after a same-size edit within that second, a shared module would run its old code. Each other file is recompiled from the current source or removed, never trusted.
     """
-    cached_root = os.path.dirname(importlib.util.cache_from_source(os.path.join(root, "fac.py")))
+    cached_root = os.path.dirname(importlib.util.cache_from_source(os.path.join(root, FAC_PY_NAME)))
     is_hash_checked = _imp.check_hash_based_pycs != "never"
     for path in _iter_files(cached_root):
         if is_hash_checked and _is_checked_hash(path):
@@ -25,7 +27,7 @@ def ensure_checked(root: str) -> None:
 
 def _iter_files(cached_root: str) -> Iterator[str]:
     for directory, subdirectories, names in os.walk(cached_root):
-        subdirectories[:] = [name for name in subdirectories if not name.startswith(".")]
+        subdirectories[:] = [name for name in subdirectories if not is_hidden_name(name)]
         for name in names:
             yield os.path.join(directory, name)
 

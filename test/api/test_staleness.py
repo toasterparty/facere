@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from ..helpers import Fac, edit, run_fac
+from ..helpers import Fac, edit, run_fac, state_dir
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs symlinks and file modes")
 
@@ -259,7 +259,7 @@ def test_output_edited_by_hand_reruns_the_rule(root: Path, fac: Fac) -> None:
 @pytest.mark.project("shout")
 def test_lost_state_reruns_the_rule(root: Path, fac: Fac) -> None:
     fac()
-    shutil.rmtree(root / "build" / ".fac")
+    shutil.rmtree(state_dir(root / "build"))
 
     result = fac()
 
@@ -269,7 +269,7 @@ def test_lost_state_reruns_the_rule(root: Path, fac: Fac) -> None:
 @pytest.mark.project("shout")
 def test_unreadable_state_counts_as_lost(root: Path, fac: Fac) -> None:
     fac()
-    (root / "build" / ".fac" / "state.db").write_bytes(b"not a database")
+    (state_dir(root / "build") / "state.db").write_bytes(b"not a database")
 
     first = fac()
     second = fac()
@@ -284,7 +284,7 @@ def test_unreadable_state_counts_as_lost(root: Path, fac: Fac) -> None:
 def test_unwritable_state_fails_the_rule_naming_the_database(root: Path, fac: Fac) -> None:
     fac()
     (root / "a.txt").write_text("ho")
-    os.chmod(root / "build" / ".fac" / "state.db", stat.S_IREAD)
+    os.chmod(state_dir(root / "build") / "state.db", stat.S_IREAD)
 
     result = fac()
 
@@ -301,7 +301,7 @@ def test_unwritable_state_holding_an_undeclared_output_fails_before_building(
 ) -> None:
     fac()
     edit(root / "fac.py", '"x.txt"', '"y.txt"')
-    os.chmod(root / "build" / ".fac" / "state.db", stat.S_IREAD)
+    os.chmod(state_dir(root / "build") / "state.db", stat.S_IREAD)
 
     result = fac()
 
@@ -654,12 +654,12 @@ def test_reader_of_a_rule_marked_always_executes_when_its_output_changes(
 @pytest.mark.project("shout")
 def test_state_of_another_schema_version_is_dropped_whole(root: Path, fac: Fac) -> None:
     fac()
-    with contextlib.closing(sqlite3.connect(root / "build" / ".fac" / "state.db")) as connection:
+    with contextlib.closing(sqlite3.connect(state_dir(root / "build") / "state.db")) as connection:
         connection.executescript("CREATE TABLE retired (id INTEGER); PRAGMA user_version = 1;")
 
     result = fac()
 
     assert result.err == "Finished in <elapsed>. Executed 1 rule.\n"
-    with contextlib.closing(sqlite3.connect(root / "build" / ".fac" / "state.db")) as connection:
+    with contextlib.closing(sqlite3.connect(state_dir(root / "build") / "state.db")) as connection:
         tables = connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         assert "retired" not in {name for (name,) in tables}

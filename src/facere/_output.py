@@ -64,9 +64,14 @@ class Output:
             self._write(waiting)
 
     def _write(self, chunks: Iterable[Chunk]) -> None:
-        for is_stderr, data in chunks:
-            if data:
-                write_data(self._stderr if is_stderr else self._stdout, data)
+        write_chunks(chunks, self._stdout, self._stderr)
+
+
+def write_chunks(chunks: Iterable[Chunk], stdout: TextIO, stderr: TextIO) -> None:
+    """Write each of `chunks` that holds anything to `stdout` or `stderr`, as write_data does."""
+    for is_stderr, data in chunks:
+        if data:
+            write_data(stderr if is_stderr else stdout, data)
 
 
 def write_data(stream: TextIO, data: bytes | str) -> None:
@@ -103,10 +108,8 @@ def ensure_held_for_debugger(context: Context, recipe: Recipe) -> None:
     """Hold the terminal for the rule's `recipe` until it ends, first writing what it wrote so far, so a debugger's prompt reaches the terminal while the recipe waits on it, and its output keeps its order."""
     if recipe.terminal_hold is not None or context.output is None:
         return
-    before = list(recipe.output)
-    recipe.output.clear()
     hold = contextlib.ExitStack()
-    hold.enter_context(context.output.hold_terminal(before, []))
+    hold.enter_context(context.output.hold_terminal(recipe.take_output(), []))
     recipe.terminal_hold = hold
 
 
@@ -120,7 +123,7 @@ class _RecipeBytes:
 
     def write(self, data: bytes) -> int:
         recipe = self._context.find_rule_recipe()
-        if recipe is None or recipe.terminal_hold is not None:
+        if recipe is None or recipe.shares_streams:
             self._stream.flush()
             return self._stream.buffer.write(data)
         recipe.output.append((self._is_stderr, bytes(data)))
@@ -145,7 +148,7 @@ class _RecipeText:
 
     def write(self, text: str) -> int:
         recipe = self._context.find_rule_recipe()
-        if recipe is None or recipe.terminal_hold is not None:
+        if recipe is None or recipe.shares_streams:
             return self._stream.write(text)
         recipe.output.append((self._is_stderr, text))
         return len(text)

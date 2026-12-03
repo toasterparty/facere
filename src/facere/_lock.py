@@ -10,6 +10,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 
+from facere._context import calc_state_dir
 from facere._diagnostics import Diagnostic, FacereError
 
 _PID_FILE_NAME = "lock.pid"
@@ -23,33 +24,39 @@ class LockTimeoutError(Exception):
 
 
 class OutputLock:
-    """The exclusive hold of one output directory, named `out_dir` in messages, whose state lies in the absolute `state_dir`.
+    """The exclusive hold of the output directory `out_dir`, which messages name as given, relative to the absolute `root`.
 
     Take and give it on one thread, since Windows ties a mutex to the thread that took it. While it holds the lock, the holder keeps its PID in the state directory, only so that a waiting invocation can name it, and as it gives the lock removes that file with each directory made for it that is still empty, so an invocation that built nothing leaves nothing.
     """
 
-    def __init__(self, out_dir: str, state_dir: str) -> None:
+    def __init__(self, root: str, out_dir: str) -> None:
         self._out_dir = out_dir
-        self._pid_file = os.path.join(state_dir, _PID_FILE_NAME)
-        resolved = os.path.normcase(os.path.realpath(os.path.dirname(state_dir)))
-        self._key = hashlib.sha256(os.fsencode(resolved)).hexdigest()[:_KEY_CHARS]
+        self._pid_file = os.path.join(root, calc_state_dir(out_dir), _PID_FILE_NAME)
+        resolved = os.path.normcase(os.path.realpath(os.path.join(root, out_dir)))
+        key = hashlib.sha256(os.fsencode(resolved)).hexdigest()[:_KEY_CHARS]
+        self._name = _calc_name(key)
         self._handle: int | None = None
         self._made_dirs: list[str] = []
+
+    @property
+    def name(self) -> str:
+        """The name of what the kernel locks: a named mutex on Windows, and on POSIX a file's path."""
+        return self._name
 
     @property
     def is_held(self) -> bool:
         return self._handle is not None
 
-    def take(self, timeout_s: float | None, wait_cb: Callable[[int | None], None]) -> None:
+    def take(self, timeout_s: float | None, wait_cb: Callable[[str], None]) -> None:
         """Wait for the lock, as long as it takes, or raise LockTimeoutError after `timeout_s` seconds.
 
-        `wait_cb` is called once if the lock is held, with its holder's PID, or None where that is unknown. Raises FacereError at once where the holder is this process or one that started it, which would never give the lock.
+        `wait_cb` is called once if the lock is held, with the line an invocation prints as it starts to wait. Raises FacereError at once where the holder is this process or one that started it, which would never give the lock.
         """
         assert self._handle is None
         deadline_s = None if timeout_s is None else time.monotonic() + timeout_s
         has_waited = False
         checked_holder = None
-        while (handle := _try_take(self._key)) is None:
+        while (handle := _try_take(self._name)) is None:
             holder = self._read_holder()
             # Each holder is checked once, since without /proc walking the ancestors runs ps for each.
             if holder is not None and holder != checked_holder:
@@ -64,7 +71,9 @@ class OutputLock:
                     f"{_describe(holder)} still held the output directory {self._out_dir} {waited}"
                 )
             if not has_waited:
-                wait_cb(holder)
+                wait_cb(
+                    f"waiting for {_describe(holder)}, which holds the output directory {self._out_dir}"
+                )
                 has_waited = True
             time.sleep(min(_RETRY_S, remaining_s))
         self._handle = handle
@@ -83,7 +92,7 @@ class OutputLock:
         for directory in reversed(self._made_dirs):
             with contextlib.suppress(OSError):
                 os.rmdir(directory)
-        _give(self._key, self._handle)
+        _give(self._name, self._handle)
         self._handle = None
 
     def _read_holder(self) -> int | None:
@@ -92,11 +101,6 @@ class OutputLock:
                 return int(file.read())
         except (OSError, ValueError):
             return None
-
-
-def describe_wait(holder: int | None, out_dir: str) -> str:
-    """Return the line an invocation prints once as it starts to wait for the lock on `out_dir`."""
-    return f"waiting for {_describe(holder)}, which holds the output directory {out_dir}"
 
 
 def _make_dirs(directory: str) -> list[str]:
@@ -159,9 +163,12 @@ if sys.platform == "win32":
     _kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry)]
     _kernel32.Process32NextW.restype = wintypes.BOOL
 
-    def _try_take(key: str) -> int | None:
-        """Return a handle on the mutex `key` names, owned by the calling thread, or None where another thread or process owns it."""
-        handle = _kernel32.CreateMutexW(None, False, f"Local\\facere-{key}")
+    def _calc_name(key: str) -> str:
+        return f"Local\\facere-{key}"
+
+    def _try_take(name: str) -> int | None:
+        """Return a handle on the mutex `name`, owned by the calling thread, or None where another thread or process owns it."""
+        handle = _kernel32.CreateMutexW(None, False, name)
         if not handle:
             raise ctypes.WinError(ctypes.get_last_error())
         if _kernel32.WaitForSingleObject(handle, 0) in (_WAIT_OBJECT_0, _WAIT_ABANDONED):
@@ -169,7 +176,7 @@ if sys.platform == "win32":
         _kernel32.CloseHandle(handle)
         return None
 
-    def _give(key: str, handle: int) -> None:
+    def _give(name: str, handle: int) -> None:
         _kernel32.ReleaseMutex(handle)
         _kernel32.CloseHandle(handle)
 
@@ -201,9 +208,11 @@ else:
 
     _PROC_STAT_PARENT_FIELD = 1
 
-    def _try_take(key: str) -> int | None:
-        """Return a descriptor holding `flock` on the file `key` names, or None where another descriptor holds it."""
-        path = _calc_lock_path(key)
+    def _calc_name(key: str) -> str:
+        return os.path.join(_LOCK_DIR, f"facere-{key}.lock")
+
+    def _try_take(path: str) -> int | None:
+        """Return a descriptor holding `flock` on the file at `path`, or None where another descriptor holds it."""
         while True:
             descriptor = _open_lock_file(path)
             try:
@@ -219,15 +228,11 @@ else:
                 return descriptor
             os.close(descriptor)
 
-    def _give(key: str, handle: int) -> None:
-        path = _calc_lock_path(key)
+    def _give(path: str, handle: int) -> None:
         with contextlib.suppress(OSError):
             if _is_at(handle, path):
                 os.remove(path)
         os.close(handle)
-
-    def _calc_lock_path(key: str) -> str:
-        return os.path.join(_LOCK_DIR, f"facere-{key}.lock")
 
     def _open_lock_file(path: str) -> int:
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC

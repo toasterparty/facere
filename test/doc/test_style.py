@@ -2,12 +2,11 @@
 
 import ast
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 
-from ..helpers import EXAMPLES, REPO
+from ..helpers import EXAMPLES, REPO, TARGET_DECORATORS, is_target_definition
 
 _SNIPPET = re.compile(r"^```python\n(.*?)^```", re.MULTILINE | re.DOTALL)
-_FAC_DECORATORS = {"fac.rule", "fac.task"}
 
 
 def _load_sources() -> Iterator[tuple[str, ast.Module]]:
@@ -31,15 +30,7 @@ def _find(is_violation: Callable[[ast.AST], bool]) -> list[str]:
     ]
 
 
-def _is_fac_decorated(node: ast.FunctionDef) -> bool:
-    for decorator in node.decorator_list:
-        target = decorator.func if isinstance(decorator, ast.Call) else decorator
-        if ast.unparse(target) in _FAC_DECORATORS:
-            return True
-    return False
-
-
-def _has_keyword(node: ast.AST, callee: set[str], keyword: str) -> bool:
+def _has_keyword(node: ast.AST, callee: Collection[str], keyword: str) -> bool:
     return (
         isinstance(node, ast.Call)
         and ast.unparse(node.func) in callee
@@ -54,7 +45,7 @@ def test_annotations_appear_only_where_facere_reads_them() -> None:
         if node.returns is not None:
             return True
         annotated = any(arg.annotation is not None for arg in node.args.args)
-        return annotated and not _is_fac_decorated(node)
+        return annotated and not is_target_definition(node)
 
     assert _find(is_violation) == []
 
@@ -117,7 +108,7 @@ def test_signatures_never_mix_inline_paths_with_named_ones() -> None:
 
 
 def test_rules_keep_their_function_names() -> None:
-    assert _find(lambda node: _has_keyword(node, _FAC_DECORATORS, "name")) == []
+    assert _find(lambda node: _has_keyword(node, TARGET_DECORATORS, "name")) == []
 
 
 def test_the_output_directory_is_fac_out_with_no_argument() -> None:

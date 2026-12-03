@@ -5,7 +5,6 @@ A process per cycle, rather than an invocation in this one, since Python cannot 
 
 import os
 import posixpath
-import signal
 import subprocess
 import sys
 import time
@@ -13,10 +12,10 @@ from collections.abc import Iterable
 
 from facere import _state
 from facere._cache import Entry, Listing, poll_directory, poll_file
+from facere._context import FAC_PY_NAME
 from facere._diagnostics import format_path
 from facere._filesystem import FileSystems
-from facere._observed import ABSENT
-from facere._schedule import Signals, watch_signals
+from facere._signals import Signals, send_interrupt, send_stop, watch_signals
 from facere._summary import Outcome, Summary, format_summary
 
 WATCHING = "fac: watching for changes"
@@ -27,7 +26,6 @@ _QUIET_S = 0.1
 # How long an interrupted cycle gets to end on its own, as one the terminal's Ctrl-C reached does, before it is
 # interrupted itself.
 _INTERRUPT_WAIT_S = 2.0
-_ROOT_FAC_PY = "fac.py"
 
 _Seen = str | tuple[str, ...]
 # What a look found of a path: a file's hash, or ABSENT where none was there, or a directory's entries, none where
@@ -37,7 +35,7 @@ _Change = tuple[_Seen, _Seen]
 
 
 def watch(cycle_args: list[str], root: str, state_path: str, targets: str) -> int:
-    """Run a cycle of `fac CYCLE_ARGS...` whenever what the last one observed changes, until interrupted or stopped, and return the exit status, after printing the closing line. `state_path` is where each cycle records what it observed, under `targets`."""
+    """Run a cycle of `fac CYCLE_ARGS...` whenever what the last one observed changes, until interrupted or stopped, and return the exit status, after printing the closing line. `cycle_args` make each cycle record what it observed in `state_path`, under `targets`."""
     start_s = time.perf_counter()
     with watch_signals() as signals:
         outcome = _Supervisor(cycle_args, root, state_path, targets, signals).run()
@@ -133,13 +131,13 @@ class _Supervisor:
                     if before.get(path, seen) != seen
                 }
             if (moved or self._signals.is_stop_requested) and not is_stop_sent:
-                _stop(cycle)
+                send_stop(cycle)
                 is_stop_sent = True
         self._cycle = None
         return moved, status
 
     def _start_cycle(self) -> subprocess.Popen[bytes]:
-        command = [sys.executable, "-m", "facere", "--watched", *self._cycle_args]
+        command = [sys.executable, "-m", "facere", *self._cycle_args]
         if sys.platform == "win32":
             # So CTRL_BREAK_EVENT reaches the cycle alone. The cycle turns Ctrl-C, which this disables, back on.
             return subprocess.Popen(command, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
@@ -154,7 +152,7 @@ class _Supervisor:
             try:
                 cycle.wait(_INTERRUPT_WAIT_S)
             except subprocess.TimeoutExpired:
-                _interrupt(cycle)
+                send_interrupt(cycle)
                 cycle.wait()
         except KeyboardInterrupt:
             cycle.kill()
@@ -169,11 +167,11 @@ class _Supervisor:
             entries = {}
         else:
             self._loaded_digest, observation = loaded
-            entries = _state.load(self._state_path).hashes
+            entries = _state.load_hashes(self._state_path)
         files = dict(observation.files)
         # A cycle that failed before collection observed nothing, so writing the root's fac.py starts the next.
-        if _ROOT_FAC_PY not in files:
-            files[_ROOT_FAC_PY] = _get_digest(self._look_file(_ROOT_FAC_PY, None, time.time_ns()))
+        if FAC_PY_NAME not in files:
+            files[FAC_PY_NAME] = _get_digest(self._look_file(FAC_PY_NAME, None, time.time_ns()))
         self._files = files
         self._dirs = dict(observation.dirs)
         self._outputs = observation.outputs
@@ -287,20 +285,4 @@ class _Supervisor:
 
 
 def _get_digest(look: Entry | None) -> str:
-    return ABSENT if look is None else look.digest
-
-
-def _stop(cycle: subprocess.Popen[bytes]) -> None:
-    """Ask `cycle` for a graceful stop."""
-    if sys.platform == "win32":
-        cycle.send_signal(signal.CTRL_BREAK_EVENT)
-    else:
-        cycle.send_signal(signal.SIGTERM)
-
-
-def _interrupt(cycle: subprocess.Popen[bytes]) -> None:
-    """Interrupt `cycle`, or on Windows, where no Ctrl-C can be sent to one process, stop it."""
-    if sys.platform == "win32":
-        cycle.send_signal(signal.CTRL_BREAK_EVENT)
-    else:
-        cycle.send_signal(signal.SIGINT)
+    return _state.ABSENT if look is None else look.digest

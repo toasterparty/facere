@@ -7,6 +7,7 @@ import posixpath
 import stat
 import sys
 import threading
+import time
 from collections.abc import Iterable, Iterator
 from typing import NamedTuple
 
@@ -14,6 +15,9 @@ from facere._context import (
     STATE_DIR_NAME,
     calc_path_key,
     holds_state,
+    is_hidden_name,
+    is_in_hidden_dir,
+    is_outside_root,
     is_within,
     iter_self_and_parents,
 )
@@ -75,12 +79,12 @@ class Look(enum.Enum):
 class HashCache:
     """The hashes of files and directory trees, from `entries` where a stat vouches for one, and what this session saw of each path.
 
-    An entry is trusted where its stamp matches a stat of the file, it isn't racy, and its file system's timestamps prove something. `start_ns` is the clock's reading as the session started, which decides what is racy. Any thread may call any method: one lock guards the changes to save, and is never held while a file is read.
+    An entry is trusted where its stamp matches a stat of the file, it isn't racy, and its file system's timestamps prove something. The clock's reading as the cache is created, which starts the session, decides what is racy. Any thread may call any method: one lock guards the changes to save, and is never held while a file is read.
     """
 
-    def __init__(self, entries: dict[str, Entry], start_ns: int) -> None:
+    def __init__(self, entries: dict[str, Entry]) -> None:
         self._entries = entries
-        self._start_ns = start_ns
+        self._start_ns = time.time_ns()
         self._file_systems = FileSystems()
         self._lock = threading.Lock()
         self._seen: dict[str, Hashed] = {}
@@ -291,13 +295,9 @@ class Snapshot:
         return mark is None or mark not in self._find_marks_by_key(calc_path_key(path))
 
     def _is_listed(self, path: str) -> bool:
-        if os.path.isabs(path) or path == ".." or path.startswith("../"):
-            return False
-        if is_within(path, self._out_dir):
+        if is_outside_root(path) or is_within(path, self._out_dir) or is_in_hidden_dir(path):
             return False
         directory = posixpath.dirname(path)
-        if any(part.startswith(".") for part in directory.split("/")):
-            return False
         return not any(
             os.path.islink(parent) or holds_state(parent)
             for parent in iter_self_and_parents(directory)
@@ -323,7 +323,7 @@ def iter_listed_files(out_dir: str) -> Iterator[str]:
         subdirectories[:] = [
             name
             for name in subdirectories
-            if not name.startswith(".")
+            if not is_hidden_name(name)
             and not is_within(posixpath.normpath(posixpath.join(relative, name)), out_dir)
         ]
         for name in names:
@@ -332,7 +332,7 @@ def iter_listed_files(out_dir: str) -> Iterator[str]:
 
 def calc_entries(names: Iterable[str]) -> tuple[str, ...]:
     """Return the entry names a directory listing gave, less hidden ones, sorted, so they compare equal whatever order the listing gave them in."""
-    return tuple(sorted(name for name in names if not name.startswith(".")))
+    return tuple(sorted(name for name in names if not is_hidden_name(name)))
 
 
 def fetch_file_stamp(path: str) -> str | None:

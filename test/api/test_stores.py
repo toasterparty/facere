@@ -66,6 +66,19 @@ def test_virtual_outputs_claimed_twice_unwritten_or_overwritten_as_a_file_fail_c
     ]
 
 
+@pytest.mark.project("case_paths")
+def test_file_stores_whose_paths_differ_only_in_case_fail_collection(fac: Fac) -> None:
+    result = fac()
+
+    assert result.status == 2
+    assert result.err.splitlines() == [
+        "fac.py:16:2: error: 2 FileStore values share the path build/Table.txt, compared without case",
+        "fac.py:16:2: note: rule 'upper' (build/Table.txt[a]) declares a virtual output of one",
+        "fac.py:21:2: note: rule 'lower' (build/table.txt[b]) declares a virtual output of one",
+        "Failed after <elapsed>.",
+    ]
+
+
 @pytest.mark.project("virtual_cycle")
 def test_rules_reading_each_others_virtual_outputs_fail_as_a_cycle(fac: Fac) -> None:
     result = fac()
@@ -266,13 +279,19 @@ def test_a_recipe_opening_a_file_store_it_writes_nothing_to_fails(fac: Fac) -> N
 
 
 @pytest.mark.project("table")
-def test_a_file_store_path_target_builds_every_rule_writing_to_it(fac: Fac) -> None:
-    assert fac("build/table.txt").err == "Finished in <elapsed>. Executed 2 rules.\n"
+@pytest.mark.parametrize("target", ["build/table.txt", "./build//table.txt"])
+def test_a_file_store_path_target_builds_every_rule_writing_to_it(fac: Fac, target: str) -> None:
+    assert fac(target).err == "Finished in <elapsed>. Executed 2 rules.\n"
 
 
 @pytest.mark.project("table")
-def test_a_virtual_output_target_builds_the_one_rule_writing_it(root: Path, fac: Fac) -> None:
-    result = fac("build/table.txt[b]")
+@pytest.mark.parametrize(
+    "target", ["build/table.txt[b]", "./build/../build/table.txt[b]", "build\\table.txt[b]"]
+)
+def test_a_virtual_output_target_builds_the_one_rule_writing_it(
+    root: Path, fac: Fac, target: str
+) -> None:
+    result = fac(target)
 
     assert result.err == "Finished in <elapsed>. Executed 1 rule.\n"
     assert (root / "build" / "table.txt").read_text() == "b=beta\n"
@@ -382,6 +401,87 @@ def test_a_rule_whose_one_store_fails_keeps_the_other_store_written_and_executes
     assert retried.err == "Finished in <elapsed>. Executed 1 rule.\n"
 
 
+def _read_store_calls(root: Path) -> list[str]:
+    """Return the store methods the flush fixture called, in order."""
+    return (root / "calls.txt").read_text().splitlines()
+
+
+@pytest.mark.project("flush")
+def test_a_flush_calls_update_then_stamp_then_read(root: Path, fac: Fac) -> None:
+    fac("note")
+
+    assert _read_store_calls(root) == ["log.update", "log.stamp", "log.read"]
+
+
+@pytest.mark.project("flush")
+def test_a_rule_inputting_a_file_store_path_flushes_that_store_alone_before_it(
+    root: Path, fac: Fac
+) -> None:
+    fac("shout", "note")
+
+    assert _read_store_calls(root) == [
+        "table.write",
+        "table.read",
+        "shout",
+        "log.update",
+        "log.stamp",
+        "log.read",
+    ]
+
+
+@pytest.mark.project("flush")
+def test_a_failed_rule_s_values_are_dropped_and_those_of_the_rules_that_finished_written(
+    root: Path, fac: Fac
+) -> None:
+    failed = fac("-k", "note", "broken")
+    current = fac("note")
+
+    assert failed.status == 1
+    assert failed.err.splitlines()[-3:] == [
+        "RuntimeError: broken",
+        "fac.py:72:2: error: rule 'broken' (broken[c]) failed",
+        "Failed after <elapsed>. Executed 2 rules.",
+    ]
+    assert json.loads((root / "log.json").read_text()) == {"a": "alpha", "b": "beta"}
+    assert current.err == "Finished in <elapsed>. No work to do. 2 outputs up to date.\n"
+
+
+@pytest.mark.project("flush")
+def test_a_failed_flush_forgets_what_the_store_held_though_its_stamp_is_unchanged(
+    root: Path, fac: Fac
+) -> None:
+    fac("note")
+    edit(root / "fac.py", '"alpha"', '"ALPHA"')
+    (root / "drop-update").touch()
+
+    failed = fac("note")
+    (root / "drop-update").unlink()
+    retried = fac("note")
+
+    assert failed.err.splitlines() == [
+        "fac.py:56:2: error: store Log failed: its read found note[b] changed, though no rule wrote it",
+        "Failed after <elapsed>. Executed 1 rule. 1 output up to date.",
+    ]
+    assert retried.err == "Finished in <elapsed>. Executed 2 rules.\n"
+    assert json.loads((root / "log.json").read_text()) == {"a": "ALPHA", "b": "beta"}
+
+
+@pytest.mark.project("shadowed")
+def test_a_file_new_in_a_directory_output_shadows_a_store_writer_s_record_awaiting_its_flush(
+    fac: Fac,
+) -> None:
+    built = fac("-j1")
+    shadowed = fac("-j1")
+
+    assert built.err == "Finished in <elapsed>. Executed 3 rules.\n"
+    # configure executes again and now finds the generated header, which nothing orders it after.
+    assert shadowed.err.splitlines() == [
+        "fac.py:25:2: error: rule 'configure' (build/table.txt[config]) failed: its recipe reported reading build/gen/config.h, though no fac.Input or fac.OrderOnly parameter orders it after the rule that outputs it",
+        "fac.py:30:2: note: rule 'generate' (build/gen) outputs build/gen/config.h",
+        "Failed after <elapsed>.",
+    ]
+
+
 def _read_calls(root: Path) -> list[str]:
     """Return the virtual sources the sources fixture's signature function was called for, in sorted order, since calls run concurrently."""
     calls = root / "calls.txt"
@@ -447,6 +547,24 @@ def test_a_signature_that_raises_fails_every_rule_inputting_its_source(
         "fac.py:23:2: error: rule 'compile' (build/c.o) failed: the signature of its input cc raised FileNotFoundError",
         "Failed after <elapsed>. Executed 1 rule.",
     ]
+
+
+@pytest.mark.project("sources")
+def test_a_signature_that_raises_is_called_and_printed_once_though_a_task_splits_the_targets(
+    root: Path, fac: Fac
+) -> None:
+    (root / "cc.version").unlink()
+
+    result = fac("-k", "build/a.o", "announce", "build/b.o")
+
+    assert result.status == 1
+    assert result.err.splitlines()[-4:] == [
+        "FileNotFoundError: [Errno 2] No such file or directory: 'cc.version'",
+        "fac.py:23:2: error: rule 'compile' (build/a.o) failed: the signature of its input cc raised FileNotFoundError",
+        "fac.py:23:2: error: rule 'compile' (build/b.o) failed: the signature of its input cc raised FileNotFoundError",
+        "Failed after <elapsed>. Executed 1 task.",
+    ]
+    assert _read_calls(root) == ["cc"]
 
 
 @pytest.mark.project("sources")

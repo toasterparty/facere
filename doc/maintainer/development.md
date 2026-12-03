@@ -66,6 +66,6 @@ VS Code suggests the extensions this project uses, from `.vscode/extensions.json
 - ty checks Windows typing too, so a `sys.platform == "win32"` test that looks redundant may be what lets it accept a POSIX-only call such as `os.killpg`.
 - ty rejects narrowing an inherited mutable attribute by annotation, such as `server: MyServer` on a `BaseHTTPRequestHandler` subclass (`invalid-mutable-override`). Read it through a property that asserts `isinstance` instead.
 - ty narrows `isinstance(x, dict)` to `Top[dict[Unknown, Unknown]]`, which no `dict[K, V]` parameter accepts, since `dict` is invariant. Annotate the parameter `Mapping[...]` instead.
-- ty rejects `not x` on a `tuple[...] | None` and asks for `is None` or `bool(x)`, so `not bool(task_args)` in `_build.py` is deliberate.
+- ty rejects `not x` on a `tuple[...] | None` and asks for `is None` or `bool(x)`, so `not bool(task_args)` in `_targets.py` is deliberate.
 - ty rejects returning or assigning `sqlite3`'s `fetchall()` as anything narrower than `list[Any]` (`unsound-return-statement`), so `_state._fetch` returns `list[Any]`.
-- ty checks against the project's environment, so it skips a script in `tools/` that declares its own dependencies inline, such as click, and runs through `uv run`. Ruff checks every script.
+- ty checks against the project's environment, so it skips a script in `tools/` that declares its own dependencies inline, such as click, and runs through `uv run`. `test/oracle/oracle-mutants.py` sits under the checked `test/`, so its click import and decorators carry `ty: ignore` comments. Ruff checks every script. Ruff checks every script.

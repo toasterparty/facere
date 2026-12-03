@@ -17,8 +17,8 @@ from typing import IO, TYPE_CHECKING
 
 from facere._context import Console, Context, Recipe, get_context
 from facere._diagnostics import format_entering, format_leaving
-from facere._output import Chunk, write_data
-from facere._undeclared import note_misuse, validate_command_args, validate_program
+from facere._output import Chunk, write_chunks
+from facere._undeclared import validate_command_args, validate_program
 
 if TYPE_CHECKING:
     import subprocess
@@ -152,7 +152,7 @@ def _get_recipe(caller: str) -> tuple[Context, Recipe]:
     context = get_context(caller)
     recipe = context.find_recipe()
     if recipe is None:
-        note_misuse(context, caller)
+        context.note_misuse(caller)
         raise RuntimeError(
             f"{caller} runs a command only from the recipe of a rule or task, and in a rule only on the recipe's own thread"
         )
@@ -164,7 +164,7 @@ def _resolve_console(context: Context, recipe: Recipe, console: Console | None) 
     if console is not None and not isinstance(console, Console):
         raise TypeError(f"fac.run takes a fac.Console member as console=, not {console!r}")
     if console is None:
-        console = Console.LIVE if recipe.is_task else context.console
+        console = Console.LIVE if recipe.is_task else context.settings.console
     if console is not Console.LIVE:
         return Console.ON_FAILURE if context.is_quiet else console
     if not recipe.is_task and not context.has_terminal:
@@ -199,7 +199,7 @@ def _run(
     validate_command_args(context, recipe, argv, cwd)
     if context.is_verbose:
         print(shlex.join(argv), file=sys.stderr, flush=True)
-    command_env = _build_env({**context.env, **(env or {})})
+    command_env = _build_env({**context.settings.env, **(env or {})})
     program = _resolve_program(caller, argv[0], context.root, command_env)
     validate_program(context, recipe, program)
     captured = None if is_live else subprocess.PIPE
@@ -249,10 +249,41 @@ def _run(
     return out
 
 
+def format_command_failure(error: BaseException) -> list[Chunk] | None:
+    """Return what a command's failure prints: the line giving its status and the command, then what it wrote to a captured stderr and stdout, between the lines naming the directory it ran in. Return None where `error` is no command's failure."""
+    import subprocess
+
+    if not isinstance(error, subprocess.CalledProcessError | subprocess.TimeoutExpired):
+        return None
+    if isinstance(error, subprocess.TimeoutExpired):
+        status = f"timed out after {error.timeout:g} seconds"
+    elif error.returncode < 0:
+        status = f"was killed by signal {-error.returncode}"
+    else:
+        status = f"exited with status {error.returncode}"
+    command = (
+        shlex.join(str(arg) for arg in error.cmd)
+        if isinstance(error.cmd, list | tuple)
+        else str(error.cmd)
+    )
+    shown: list[Chunk] = [(True, _to_bytes(error.stderr)), (False, _to_bytes(error.output))]
+    if any(data for _, data in shown):
+        cwd = getattr(error, "cwd", None)
+        entering, leaving = _frame(cwd if isinstance(cwd, str) else None)
+        shown = [*entering, *shown, *leaving]
+    return [(True, f"fac: command {status}: {command}\n"), *shown]
+
+
+def _to_bytes(data: bytes | str | None) -> bytes:
+    if data is None:
+        return b""
+    return data if isinstance(data, bytes) else data.encode("utf-8", "surrogateescape")
+
+
 def _locate(
     error: subprocess.SubprocessError, cwd: str | None, is_live: bool
 ) -> subprocess.SubprocessError:
-    """Return `error` naming the directory its command ran in, for the lines Facere prints around the command's captured output."""
+    """Return `error` naming the directory its command ran in, for format_command_failure."""
     if cwd is not None and not is_live:
         error.cwd = cwd  # ty: ignore[missing-attribute]
     return error
@@ -279,9 +310,7 @@ def _share_streams(context: Context, recipe: Recipe, cwd: str | None) -> Generat
             _write_now(leaving)
         return
     assert context.output is not None
-    before = [*recipe.output, *entering]
-    recipe.output.clear()
-    with context.output.hold_terminal(before, leaving):
+    with context.output.hold_terminal([*recipe.take_output(), *entering], leaving):
         yield
 
 
@@ -293,8 +322,7 @@ def _frame(cwd: str | None) -> tuple[list[Chunk], list[Chunk]]:
 
 
 def _write_now(chunks: list[Chunk]) -> None:
-    for is_stderr, data in chunks:
-        write_data(sys.stderr if is_stderr else sys.stdout, data)
+    write_chunks(chunks, sys.stdout, sys.stderr)
 
 
 def _is_same_path(path: str, other: str) -> bool:

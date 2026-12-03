@@ -140,6 +140,39 @@ def test_opening_an_undeclared_file_to_read_and_write_fails(root: Path, fac: Fac
     assert result.err == _error("4:2", "opened", "tool.cfg") + "\nFailed after <elapsed>.\n"
 
 
+@pytest.mark.project("opened")
+def test_opening_an_undeclared_hidden_file_outside_a_hidden_directory_fails(
+    root: Path, fac: Fac
+) -> None:
+    # The check exempts only hidden directories, where virtual environments live, though a watch keeps every hidden path out.
+    (root / ".tool.cfg").write_text("hidden")
+    edit(root / "fac.py", '"tool.cfg"', '".tool.cfg"')
+
+    result = fac()
+
+    assert result.status == 1
+    assert result.err == _error("4:2", "opened", ".tool.cfg") + "\nFailed after <elapsed>.\n"
+
+
+@pytest.mark.project("command")
+def test_argument_leaving_the_root_and_coming_back_in_is_checked(root: Path, fac: Fac) -> None:
+    edit(root / "fac.py", '"tool.cfg"', f'"../{root.name}/tool.cfg"')
+
+    result = fac()
+
+    assert result.status == 1
+    assert result.err == _error("6:2", "gave a command", "tool.cfg") + "\nFailed after <elapsed>.\n"
+
+
+@pytest.mark.project("declared")
+def test_declared_input_passed_leaving_the_root_and_coming_back_in_passes(
+    root: Path, fac: Fac
+) -> None:
+    edit(root / "fac.py", '"--config={config}"', f'"--config=../{root.name}/{{config}}"')
+
+    assert fac().err == EXECUTED_ONE
+
+
 @pytest.mark.project("open_in_thread")
 def test_opening_from_a_thread_the_recipe_starts_goes_unchecked(fac: Fac) -> None:
     assert fac().err == EXECUTED_ONE

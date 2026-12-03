@@ -14,13 +14,14 @@ from facere._context import (
     Context,
     Declaration,
     Kind,
+    Location,
     Pool,
-    Recipe,
     calc_path_key,
     find_context,
+    find_project_path,
     get_context,
     holds_state,
-    is_under_root,
+    is_outside_root,
     is_within,
     is_within_any,
     iter_self_and_parents,
@@ -28,7 +29,6 @@ from facere._context import (
 )
 from facere._diagnostics import Diagnostic, FacereError, Note, find_caller_locations, override
 from facere._hash import UnhashableValueError, calc_value_digest
-from facere._undeclared import note_misuse
 from facere._version import VERSION
 
 if TYPE_CHECKING:
@@ -210,7 +210,7 @@ def out(path: str = ".", suffix: str | None = None) -> str:
     relative = normalize(path, context.root)
     if is_within(relative, context.out_dir):
         mirrored = relative
-    elif os.path.isabs(relative) or relative == ".." or relative.startswith("../"):
+    elif is_outside_root(relative):
         raise ValueError(f"fac.out takes a path under the root, not {path!r}")
     else:
         mirrored = posixpath.normpath(posixpath.join(context.out_dir, relative))
@@ -246,12 +246,7 @@ def add_inputs(paths: Iterable[str]) -> None:
     Call it once its tool has run or before reading a file in Python. Each path is relative to the root, or absolute, and any spelling of one counts, such as `src/a/../b.h`. A new file under the root with the name of a reported file makes the rule stale. A file inside the output directory that no rule outputs is scratch, so only its name is kept. A file reported for the first time that changed since the invocation's first rule started executing, or since the rule outputting it finished, leaves the rule stale. Raises IsADirectoryError for a directory, and FileNotFoundError for a kept path that doesn't exist.
     """
     context = get_context("fac.add_inputs")
-    recipe = context.find_rule_recipe()
-    if recipe is None:
-        note_misuse(context, "fac.add_inputs")
-        raise RuntimeError(
-            "fac.add_inputs reports inputs only from the recipe of a rule, on the recipe's own thread, since a task records nothing"
-        )
+    recipe = context.get_rule_recipe("fac.add_inputs")
     if isinstance(paths, str):
         raise TypeError(f"fac.add_inputs takes a list of paths, not the string {paths!r}")
     for path in paths:
@@ -265,13 +260,12 @@ def add_inputs(paths: Iterable[str]) -> None:
                 "fac.add_inputs takes files, and a directory a rule reads is a fac.Input",
                 relative,
             )
-        recipe.reported_names.add(calc_path_key(posixpath.basename(relative)))
+        recipe.report_name(relative)
         if is_within(relative, context.out_dir) and not is_within_any(key, recipe.output_keys):
             continue
         if not os.path.exists(os.path.join(context.root, relative)):
             raise FileNotFoundError(errno.ENOENT, "fac.add_inputs got a missing file", relative)
-        recipe.reported.add(relative)
-        recipe.reported_keys.add(key)
+        recipe.report(relative)
 
 
 def write(output: Virtual, value: object) -> None:
@@ -280,7 +274,7 @@ def write(output: Virtual, value: object) -> None:
     Raises TypeError for a value Facere can't hash, and ValueError for a virtual output the rule doesn't declare.
     """
     context = get_context("fac.write")
-    recipe = _get_rule_recipe(context, "fac.write")
+    recipe = context.get_rule_recipe("fac.write")
     key = recipe.virtual_outputs.get(_validate_virtual("fac.write", output))
     if key is None:
         raise ValueError(
@@ -301,7 +295,7 @@ def read(virtual_input: Virtual) -> Any:  # noqa: ANN401 - a fac.Virtual carries
     Raises ValueError for a virtual source, whose content Facere knows only by its signature, and for a virtual output the rule doesn't declare.
     """
     context = get_context("fac.read")
-    recipe = _get_rule_recipe(context, "fac.read")
+    recipe = context.get_rule_recipe("fac.read")
     if _validate_virtual("fac.read", virtual_input).store is None:
         raise ValueError(
             f"fac.read got the virtual source {virtual_input!r}, whose content Facere knows only by its signature"
@@ -313,16 +307,6 @@ def read(virtual_input: Virtual) -> Any:  # noqa: ANN401 - a fac.Virtual carries
         )
     assert recipe.read_virtual_cb is not None
     return recipe.read_virtual_cb(key)
-
-
-def _get_rule_recipe(context: Context, caller: str) -> Recipe:
-    recipe = context.find_rule_recipe()
-    if recipe is None:
-        note_misuse(context, caller)
-        raise RuntimeError(
-            f"{caller} works only in the recipe of a rule, on the recipe's own thread, since a task records nothing"
-        )
-    return recipe
 
 
 def _validate_virtual(caller: str, virtual: object) -> Virtual:
@@ -349,24 +333,24 @@ def env(**variables: str | None) -> None:
     Call it while fac.py loads, as in `fac.env(LC_ALL="C", CPATH=None)`. Calls may repeat a variable's value but never change it, and `env=` to `fac.run` overrides them for one command.
     """
     context = _get_loading_context("fac.env")
+    settings = context.settings
     location, _ = find_caller_locations(context.fac_py)
     for name, value in variables.items():
         if value is not None and not isinstance(value, str):
             raise TypeError(
                 f"fac.env sets {name} to a string, or unsets it with None, not {value!r}"
             )
-        if name in context.env and context.env[name] != value:
-            earlier = context.env_locations[name]
-            raise FacereError(
-                Diagnostic(
-                    location,
-                    f"fac.env sets {name} to {value!r}, though another call set it to {context.env[name]!r}",
-                    (Note(earlier, f"fac.env sets {name} here"),),
-                )
+        if name in settings.env and settings.env[name] != value:
+            raise _build_reset_error(
+                "fac.env",
+                location,
+                f"{name} to {value!r}",
+                f"it to {settings.env[name]!r}",
+                Note(settings.env_locations[name], f"fac.env sets {name} here"),
             )
     for name, value in variables.items():
-        context.env[name] = value
-        context.env_locations.setdefault(name, location)
+        settings.env[name] = value
+        settings.env_locations.setdefault(name, location)
 
 
 def epoch(number: int) -> None:
@@ -377,18 +361,19 @@ def epoch(number: int) -> None:
     context = _get_loading_context("fac.epoch")
     if isinstance(number, bool) or not isinstance(number, int) or number < 0:
         raise ValueError(f"fac.epoch takes a whole number from 0, not {number!r}")
+    settings = context.settings
     location, _ = find_caller_locations(context.fac_py)
-    earlier = context.epoch_location
-    if earlier is not None and context.epoch != number:
-        raise FacereError(
-            Diagnostic(
-                location,
-                f"fac.epoch sets {number}, though another call set {context.epoch}",
-                (Note(earlier, "fac.epoch sets the epoch here"),),
-            )
+    earlier = settings.epoch_location
+    if earlier is not None and settings.epoch != number:
+        raise _build_reset_error(
+            "fac.epoch",
+            location,
+            str(number),
+            str(settings.epoch),
+            Note(earlier, "fac.epoch sets the epoch here"),
         )
-    context.epoch = number
-    context.epoch_location = earlier or location
+    settings.epoch = number
+    settings.epoch_location = earlier or location
 
 
 def console(mode: Console) -> None:
@@ -399,18 +384,19 @@ def console(mode: Console) -> None:
     context = _get_loading_context("fac.console")
     if not isinstance(mode, Console):
         raise TypeError(f"fac.console takes a fac.Console member, not {mode!r}")
+    settings = context.settings
     location, _ = find_caller_locations(context.fac_py)
-    earlier = context.console_location
-    if earlier is not None and context.console is not mode:
-        raise FacereError(
-            Diagnostic(
-                location,
-                f"fac.console sets {mode.name}, though another call set {context.console.name}",
-                (Note(earlier, "fac.console sets the default here"),),
-            )
+    earlier = settings.console_location
+    if earlier is not None and settings.console is not mode:
+        raise _build_reset_error(
+            "fac.console",
+            location,
+            mode.name,
+            settings.console.name,
+            Note(earlier, "fac.console sets the default here"),
         )
-    context.console = mode
-    context.console_location = earlier or location
+    settings.console = mode
+    settings.console_location = earlier or location
 
 
 def sources(*patterns: str) -> list[str]:
@@ -449,6 +435,14 @@ def _get_loading_context(caller: str) -> Context:
     return context
 
 
+def _build_reset_error(
+    caller: str, location: Location, setting: str, earlier_setting: str, earlier: Note
+) -> FacereError:
+    """Return the error for a call of `caller` at `location` setting `setting`, where the call `earlier` notes already set `earlier_setting`."""
+    message = f"{caller} sets {setting}, though another call set {earlier_setting}"
+    return FacereError(Diagnostic(location, message, (earlier,)))
+
+
 def _glob(context: Context, pattern: str) -> list[str]:
     if not isinstance(pattern, str) or not pattern:
         raise ValueError(f"fac.sources takes globs relative to the root, not {pattern!r}")
@@ -458,10 +452,9 @@ def _glob(context: Context, pattern: str) -> list[str]:
     paths = []
     is_state_by_directory: dict[str, bool] = {}
     for match in glob.glob(pattern, root_dir=context.root, recursive=True):
-        path = normalize(match, context.root)
-        absolute = os.path.join(context.root, path)
-        is_listed = is_under_root(absolute, context.root) and not is_within(path, context.out_dir)
-        if not is_listed or not os.path.isfile(absolute):
+        absolute = os.path.join(context.root, match)
+        path = find_project_path(context.root, context.out_dir, absolute)
+        if path is None or not os.path.isfile(absolute):
             continue
         if not _is_in_output_directory(context.root, path, is_state_by_directory):
             paths.append(path)

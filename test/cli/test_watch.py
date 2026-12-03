@@ -270,6 +270,24 @@ def test_a_change_restarts_a_named_task(root: Path, watch: Callable[..., _Watch]
     assert session.stop() == 143
 
 
+@pytest.mark.project("args")
+def test_each_cycle_runs_on_the_options_and_task_arguments_given(
+    root: Path, watch: Callable[..., _Watch]
+) -> None:
+    session = watch("--out", "out", "echo", "--", "a", "b")
+    assert session.read_cycle() == ["Finished in <elapsed>. Executed 1 task.", WATCHING]
+    assert (root / "out" / "echo.txt").read_text() == "one\na b"
+
+    (root / "source.txt").write_text("two\n")
+
+    assert session.read_cycle() == [
+        "fac: source.txt modified",
+        "Finished in <elapsed>. Executed 1 task.",
+        WATCHING,
+    ]
+    assert (root / "out" / "echo.txt").read_text() == "two\na b"
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no SIGHUP")
 @pytest.mark.project("copy")
 def test_a_hangup_ends_the_watch_by_the_signal_after_its_closing_line(

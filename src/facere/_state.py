@@ -7,8 +7,8 @@ import contextlib
 import os
 import sqlite3
 import time
-from collections.abc import Generator, Iterable
-from typing import Any, NamedTuple
+from collections.abc import Callable, Generator, Iterable
+from typing import Any, NamedTuple, TypeVar
 
 from facere._cache import Entry, HashChanges
 from facere._engine import Trace
@@ -29,6 +29,8 @@ _OBSERVATION_LIFETIME_NS = 30 * 24 * 60 * 60 * 10**9
 # Joins a directory's entries, since no file name holds it.
 _ENTRY_SEPARATOR = "/"
 
+_T = TypeVar("_T")
+
 
 class Record(NamedTuple):
     """A rule's last success. `trace` pairs each path its rule read and wrote with that path's hash, the inputs its recipe reported as those it found, and `added_names` holds the path key of the file name of each input reported, those outside the root included."""
@@ -45,8 +47,12 @@ class StoreRecord(NamedTuple):
     digests: dict[str, str]
 
 
+ABSENT = ""
+"""The hash an observation holds of a file that was not there."""
+
+
 class Observation(NamedTuple):
-    """What a cycle of a watch observed: the hash of each file it read as it found it, or `""` where none was there, the entries of each directory it listed, as calc_entries gives them, and which of those paths lie in a declared output. Paths are as normalize returns them."""
+    """What a cycle of a watch observed: the hash of each file it read as it found it, or ABSENT where none was there, the entries of each directory it listed, as calc_entries gives them, and which of those paths lie in a declared output. Paths are as normalize returns them."""
 
     files: dict[str, str]
     dirs: dict[str, tuple[str, ...]]
@@ -75,16 +81,14 @@ def has_added_names(records: dict[tuple[str, ...], Record]) -> bool:
 
 def load(path: str) -> State:
     """Return the state, or an empty one where it is missing, unreadable, or of another schema."""
-    empty = State({}, {}, None, frozenset(), {}, {})
-    if not os.path.exists(path):
-        return empty
-    try:
-        with contextlib.closing(sqlite3.connect(path)) as connection:
-            if connection.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA_VERSION:
-                return empty
-            return _read(connection)
-    except sqlite3.DatabaseError:
-        return empty
+    state = _try_read(path, _read)
+    return State({}, {}, None, frozenset(), {}, {}) if state is None else state
+
+
+def load_hashes(path: str) -> dict[str, Entry]:
+    """Return the hash cache's entries, as load does."""
+    hashes = _try_read(path, _read_hashes)
+    return {} if hashes is None else hashes
 
 
 def save(path: str, key: tuple[str, ...], record: Record, changes: HashChanges) -> None:
@@ -234,12 +238,7 @@ def _read(connection: sqlite3.Connection) -> State:
     declared = _read_paths(connection, "SELECT outputs FROM declared")
     is_listed = has_added_names(records)
     listing = _read_paths(connection, "SELECT paths FROM listing") if is_listed else None
-    hashes = {
-        path: Entry(stamp, digest, bool(is_racy))
-        for path, stamp, digest, is_racy in _fetch(
-            connection, "SELECT path, stamp, digest, is_racy FROM hashes"
-        )
-    }
+    hashes = _read_hashes(connection)
     stores = {
         store: StoreRecord(stamp, code, dict(_pair(_split(digests))))
         for store, stamp, code, digests in _fetch(
@@ -249,9 +248,31 @@ def _read(connection: sqlite3.Connection) -> State:
     return State(records, moved, declared, listing or frozenset(), hashes, stores)
 
 
+def _read_hashes(connection: sqlite3.Connection) -> dict[str, Entry]:
+    return {
+        path: Entry(stamp, digest, bool(is_racy))
+        for path, stamp, digest, is_racy in _fetch(
+            connection, "SELECT path, stamp, digest, is_racy FROM hashes"
+        )
+    }
+
+
 def _read_paths(connection: sqlite3.Connection, query: str) -> frozenset[str] | None:
     rows = _fetch(connection, query)
     return frozenset(_split(rows[0][0])) if rows else None
+
+
+def _try_read(path: str, read: Callable[[sqlite3.Connection], _T]) -> _T | None:
+    """Return what `read` reads of the state, or None where it is missing, unreadable, or of another schema."""
+    if not os.path.exists(path):
+        return None
+    try:
+        with contextlib.closing(sqlite3.connect(path)) as connection:
+            if connection.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA_VERSION:
+                return None
+            return read(connection)
+    except sqlite3.DatabaseError:
+        return None
 
 
 def _fetch(connection: sqlite3.Connection, query: str) -> list[Any]:

@@ -5,15 +5,13 @@ Only a cycle records it, since an invocation that built nothing leaves no output
 
 import hashlib
 import os
-import time
-from collections.abc import Iterable
+from collections.abc import Collection, Container, Iterable
 
 from facere import _state
 from facere._cache import HashCache, calc_entries, fetch_file_stamp
-from facere._context import Context, is_under_root, is_within, normalize
+from facere._context import Context, find_project_path, is_hidden
+from facere._state import ABSENT
 
-ABSENT = ""
-"""The hash of a file that was not there."""
 # The hash of a file collection read that changed before it was hashed. It matches no content, so the watch starts a
 # cycle at once.
 _MOVED = "?"
@@ -22,10 +20,10 @@ _MOVED = "?"
 class Observed:
     """What one invocation observed, through all its batches, for the watch of `targets`.
 
-    `files` holds each file's hash, `dirs` each directory's entries, as calc_entries gives them, and `outputs` the paths among them that lie in a declared output. `reads` holds each file collection opened that awaits its hash, with the stamp it had as it was opened, or None where nothing was there. Once a collection fails, `is_extending` holds, and the saved observation is extended rather than replaced, so the watch still waits on what the last collected cycle observed.
+    `files` holds each file's hash, `dirs` each directory's entries, as calc_entries gives them, and `outputs` the paths among them that lie in a declared output. `reads` holds each file collection opened that awaits its hash, with the stamp it had as it was opened, or None where nothing was there.
     """
 
-    __slots__ = ("dirs", "files", "is_extending", "outputs", "reads", "saved_digest", "targets")
+    __slots__ = ("_is_extending", "dirs", "files", "outputs", "reads", "saved_digest", "targets")
 
     def __init__(self, targets: list[str]) -> None:
         self.targets = calc_watch_key(targets)
@@ -33,10 +31,29 @@ class Observed:
         self.dirs: dict[str, tuple[str, ...]] = {}
         self.outputs: set[str] = set()
         self.reads: dict[str, str | None] = {}
-        self.is_extending = False
         self.saved_digest: str | None = None
+        self._is_extending = False
 
-    def add(
+    def add_session(
+        self,
+        cache: HashCache,
+        absent: Collection[str],
+        declared_outputs: Iterable[str],
+        failed_outputs: Iterable[str],
+    ) -> None:
+        """Add what a batch's session saw through `cache`, with the inputs it found `absent`, noting which paths lie in one of `declared_outputs`, then hash the files collection opened. What an earlier batch saw of a path is replaced, and the `failed_outputs` of rules that failed are left out, since what a failed recipe left is stale whatever its content."""
+        files = cache.get_seen_files()
+        dirs = cache.get_listed()
+        paths = {*files, *dirs, *absent}
+        outputs = _find_within(paths, declared_outputs, dirs)
+        self._add(files, dirs, absent, outputs, _find_within(outputs, failed_outputs, dirs))
+        self._resolve_reads(cache)
+
+    def note_collection_failed(self) -> None:
+        """Extend the saved observation from now on rather than replace it, so the watch still waits on what the last collected cycle observed."""
+        self._is_extending = True
+
+    def _add(
         self,
         files: dict[str, str],
         dirs: dict[str, tuple[str, ...]],
@@ -44,7 +61,7 @@ class Observed:
         outputs: set[str],
         excluded: Iterable[str],
     ) -> None:
-        """Add what a batch observed, which replaces what an earlier batch saw of the same path, leaving out `excluded`, the outputs of rules that failed, since what a failed recipe left is stale whatever its content. Call it before resolve_reads, whose hashes it must not replace."""
+        """Add what a batch observed, leaving out `excluded`. Call it before _resolve_reads, whose hashes it must not replace."""
         for path in absent:
             if path not in files:
                 self.files[path] = ABSENT
@@ -63,7 +80,7 @@ class Observed:
         """Keep `path` as a file that was not there, unless something was seen of it."""
         self.files.setdefault(path, ABSENT)
 
-    def resolve_reads(self, cache: HashCache) -> None:
+    def _resolve_reads(self, cache: HashCache) -> None:
         """Give each file collection opened the hash `cache` finds, or where it changed since it was opened, one that matches no content."""
         for path, stamp in self.reads.items():
             hashed = cache.fetch(path)
@@ -76,16 +93,16 @@ class Observed:
     def save(self, state_path: str) -> None:
         """Save what was observed as the watch's observation, unless it is what was saved already, hashing afresh the files collection opened that no build hashed. Raises OSError where the state can't be written."""
         if self.reads:
-            self.resolve_reads(HashCache({}, time.time_ns()))
+            self._resolve_reads(HashCache({}))
         observation = _state.Observation(
-            {path: digest for path, digest in self.files.items() if not _is_hidden(path)},
-            {path: digest for path, digest in self.dirs.items() if not _is_hidden(path)},
-            frozenset(path for path in self.outputs if not _is_hidden(path)),
+            {path: digest for path, digest in self.files.items() if not is_hidden(path)},
+            {path: digest for path, digest in self.dirs.items() if not is_hidden(path)},
+            frozenset(path for path in self.outputs if not is_hidden(path)),
         )
         saved = None
-        if self.is_extending or self.saved_digest is None:
+        if self._is_extending or self.saved_digest is None:
             saved = _state.load_observation(state_path, self.targets)
-        if self.is_extending and saved is not None:
+        if self._is_extending and saved is not None:
             observation = _merge(saved[1], observation)
         digest = _calc_digest(observation)
         if digest != self.saved_digest and (saved is None or saved[0] != digest):
@@ -119,17 +136,17 @@ def note_listed(observed: Observed, context: Context, path: str) -> None:
 
 
 def _find_project_path(context: Context, path: str) -> str | None:
-    if not is_under_root(path, context.root):
-        return None
-    relative = normalize(path, context.root)
-    if is_within(relative, context.out_dir) or _is_hidden(relative):
-        return None
-    return relative
+    relative = find_project_path(context.root, context.out_dir, path)
+    return None if relative is None or is_hidden(relative) else relative
 
 
-def _is_hidden(path: str) -> bool:
-    """Say whether `path`, as normalize returns it, lies in a hidden directory or names a hidden file."""
-    return any(part.startswith(".") and part not in (".", "..") for part in path.split("/"))
+def _find_within(paths: set[str], outputs: Iterable[str], dirs: Container[str]) -> set[str]:
+    """Return those of `paths` that are one of `outputs` or lie in one of them that is among `dirs`, the directories a session walked."""
+    exact = paths.intersection(outputs)
+    prefixes = tuple(f"{path}/" for path in exact if path in dirs)
+    if not prefixes:
+        return exact
+    return exact | {path for path in paths if path.startswith(prefixes)}
 
 
 def _merge(saved: _state.Observation, observation: _state.Observation) -> _state.Observation:

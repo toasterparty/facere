@@ -5,15 +5,16 @@ from pathlib import Path
 import pytest
 
 from facere import _state
-from facere._observed import ABSENT, calc_watch_key
+from facere._observed import calc_watch_key
+from facere._state import ABSENT
 
-from ..helpers import Fac, edit
-
-_STATE = "build/.fac/state.db"
+from ..helpers import Fac, edit, state_dir
 
 
 def _load(root: Path, *targets: str) -> _state.Observation:
-    loaded = _state.load_observation(str(root / _STATE), calc_watch_key(list(targets)))
+    loaded = _state.load_observation(
+        str(state_dir(root / "build") / "state.db"), calc_watch_key(list(targets))
+    )
     assert loaded is not None
     return loaded[1]
 
@@ -36,6 +37,7 @@ def test_a_cycle_records_what_collection_loaded_read_and_listed_what_it_hashed_a
         "src/b.c",
     ]
     assert sorted(observation.dirs) == ["site", "src"]
+    assert observation.dirs["site"] == ("index.html",)
     assert observation.outputs == {"build/app"}
 
 
@@ -43,7 +45,8 @@ def test_a_cycle_records_what_collection_loaded_read_and_listed_what_it_hashed_a
 def test_an_invocation_outside_a_watch_records_nothing(root: Path, fac: Fac) -> None:
     assert fac("app").status == 0
 
-    assert _state.load_observation(str(root / _STATE), calc_watch_key(["app"])) is None
+    state = str(state_dir(root / "build") / "state.db")
+    assert _state.load_observation(state, calc_watch_key(["app"])) is None
 
 
 @pytest.mark.project("kinds")

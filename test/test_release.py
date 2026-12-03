@@ -1,3 +1,5 @@
+import tomllib
+
 import pytest
 
 from facere._version import VERSION
@@ -55,7 +57,9 @@ def test_one_point_zero_is_blocked() -> None:
 
 
 def test_version_is_read_from_the_package_version_file() -> None:
-    text = (REPO / "src" / "facere" / "_version.py").read_text(encoding="utf-8")
+    with open(REPO / "pyproject.toml", "rb") as file:
+        version_file = tomllib.load(file)["tool"]["hatch"]["version"]["path"]
+    text = (REPO / version_file).read_text(encoding="utf-8")
 
     assert release.parse_version(text) == VERSION
 

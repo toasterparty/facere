@@ -13,27 +13,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-import click
+import click  # ty: ignore[import-not-found]
 
-REPO = Path(__file__).resolve().parents[1]
+REPO = Path(__file__).resolve().parents[2]
 SOURCE = REPO / "src" / "facere"
-SCRATCH_TEST = REPO / "test" / "oracle" / "test_mutants_scratch.py"
+MUTANT_CHECK = Path(__file__).with_name("mutant_check.py")
 DEFAULT_BASETEMP = REPO / "build" / "oracle-mutants"
-SCRATCH_TEST_TEXT = """\
-import os
-from pathlib import Path
-
-import pytest
-from hypothesis import Phase, settings
-
-from .test_oracle import _SETTINGS, _run_machine
-
-
-def test_mutant_is_caught(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
-    examples = int(os.environ["ORACLE_MUTANT_EXAMPLES"])
-    quick = settings(_SETTINGS, max_examples=examples, stateful_step_count=15, phases=[Phase.generate])
-    _run_machine(tmp_path / "example", capfd, quick, fixed_seed=1)
-"""
 MUTANTS = {
     "bool-hashes-as-int": (
         "_hash.py",
@@ -41,7 +26,7 @@ MUTANTS = {
         'feed(digest, b"I", int(value).to_bytes(1, "little", signed=True))',
     ),
     "values-unhashed": (
-        "_collect.py",
+        "_fingerprint.py",
         '            ("parameter", definition.values, output_keys),\n',
         "",
     ),
@@ -51,8 +36,8 @@ MUTANTS = {
         "        return None",
     ),
     "module-attributes-unfollowed": (
-        "_collect.py",
-        "        return _is_project_code(context, module)",
+        "_fingerprint.py",
+        "        return is_project_code(context, module)",
         "        return False",
     ),
     "docstrings-kept": (
@@ -60,14 +45,14 @@ MUTANTS = {
         "        if ast.get_docstring(inner, clean=False) is not None:",
         "        if False:",
     ),
-    "env-unhashed": ("_collect.py", '        feed(digest, b"env", env)\n', ""),
+    "env-unhashed": ("_fingerprint.py", '        feed(digest, b"env", env)\n', ""),
     "epoch-unhashed": (
-        "_collect.py",
-        '        feed(digest, b"epoch", str(context.epoch).encode())\n',
+        "_fingerprint.py",
+        '        feed(digest, b"epoch", str(settings.epoch).encode())\n',
         "",
     ),
     "paths-unhashed": (
-        "_collect.py",
+        "_fingerprint.py",
         '            ("path parameter", definition.path_values, None),\n',
         "",
     ),
@@ -97,7 +82,7 @@ MUTANTS = {
         "    if True:\n        return records",
     ),
     "order-only-paths-unhashed": (
-        "_collect.py",
+        "_define.py",
         "            value = path_values[parameter] = paths if slot.is_list else paths[0]",
         "            value = paths if slot.is_list else paths[0]\n"
         "            if slot.kind is not Kind.ORDER_ONLY:\n"
@@ -105,7 +90,7 @@ MUTANTS = {
     ),
     "failed-record-kept": (
         "_build.py",
-        "            self._remove_saved([_state.calc_key(rule.outputs)])",
+        "            self._remove_saved([_state.calc_key(rule.keys)])",
         "            pass",
     ),
     "keep-going-stops": (
@@ -137,7 +122,7 @@ MUTANTS = {
 
 
 def _run_oracle(examples: int, basetemp: Path) -> subprocess.CompletedProcess[str]:
-    command = ["uv", "run", "--locked", "--directory", str(REPO), "pytest", str(SCRATCH_TEST)]
+    command = ["uv", "run", "--locked", "--directory", str(REPO), "pytest", str(MUTANT_CHECK)]
     command += ["-n0", "-q", "-x", f"--basetemp={basetemp}"]
     env = {**os.environ, "ORACLE_MUTANT_EXAMPLES": str(examples)}
     return subprocess.run(command, capture_output=True, text=True, env=env, check=False)
@@ -166,7 +151,7 @@ def _check_mutant(name: str, examples: int, basetemp: Path) -> str:
 @click.option(
     "--examples", default=60, show_default=True, help="Examples the oracle runs per mutant."
 )
-@click.option(
+@click.option(  # ty: ignore[dynamic-function-decorator-return]
     "--basetemp",
     type=click.Path(path_type=Path),
     default=DEFAULT_BASETEMP,
@@ -175,14 +160,10 @@ def _check_mutant(name: str, examples: int, basetemp: Path) -> str:
 )
 def main(names: tuple[str, ...], examples: int, basetemp: Path) -> None:
     """Check that the oracle catches each mutant in NAMES, or every mutant when none is named."""
-    SCRATCH_TEST.write_text(SCRATCH_TEST_TEXT, encoding="utf-8")
-    try:
-        results = {}
-        for name in names or MUTANTS:
-            results[name] = _check_mutant(name, examples, basetemp)
-            click.echo(f"{name}: {results[name]}")
-    finally:
-        SCRATCH_TEST.unlink()
+    results = {}
+    for name in names or MUTANTS:
+        results[name] = _check_mutant(name, examples, basetemp)
+        click.echo(f"{name}: {results[name]}")
     if not all(result.startswith("CAUGHT") for result in results.values()):
         sys.exit(1)
 

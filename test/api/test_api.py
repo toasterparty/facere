@@ -8,7 +8,7 @@ import pytest
 
 import facere
 
-from ..helpers import Fac
+from ..helpers import Fac, edit, state_dir
 
 
 def test_all_exports_exactly_the_fac_py_interface() -> None:
@@ -66,6 +66,18 @@ def test_out_mirrors_a_path_inside_the_output_directory(fac: Fac) -> None:
     assert fac().out == "build/src/a.o build build/b build/c.h\n"
 
 
+@pytest.mark.parametrize("path", ["..", "../b"])
+@pytest.mark.project("out_paths")
+def test_out_of_a_path_outside_the_root_fails(root: Path, fac: Fac, path: str) -> None:
+    edit(root / "fac.py", 'fac.out("./b")', f'fac.out("{path}")')
+
+    result = fac()
+
+    assert result.status == 1
+    message = f"ValueError: fac.out takes a path under the root, not '{path}'"
+    assert message in result.err.splitlines()
+
+
 @pytest.mark.project("text_files")
 def test_text_files_read_and_write_as_utf_8_with_lf_line_endings(root: Path, fac: Fac) -> None:
     fac()
@@ -101,7 +113,7 @@ def test_out_flag_naming_the_root_fails(root: Path, fac: Fac) -> None:
         "fac: error: --out names the root, where outputs would mix with sources",
         "Failed after <elapsed>.",
     ]
-    assert not (root / ".fac").exists()
+    assert not state_dir(root).exists()
 
 
 @pytest.mark.project("where")
@@ -219,7 +231,7 @@ def test_shared_module_imports_from_the_root_and_leaves_no_pycache_there(
     assert sorted(
         path.name
         for path in root.rglob("*.pyc")
-        if (root / "build" / ".fac" / "pycache") in path.parents
+        if (state_dir(root / "build") / "pycache") in path.parents
     ) == [
         f"__init__.{sys.implementation.cache_tag}.pyc",
         f"words.{sys.implementation.cache_tag}.pyc",
@@ -230,7 +242,7 @@ def test_shared_module_imports_from_the_root_and_leaves_no_pycache_there(
 def test_shared_module_bytecode_is_validated_by_hash_and_reused(root: Path, fac: Fac) -> None:
     fac()
     fac()
-    [path] = (root / "build" / ".fac" / "pycache").rglob(
+    [path] = (state_dir(root / "build") / "pycache").rglob(
         f"words.{sys.implementation.cache_tag}.pyc"
     )
     before = path.stat().st_mtime_ns

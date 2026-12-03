@@ -40,3 +40,8 @@ def readme(output: fac.Output = fac.out("readme.txt")):
 @fac.rule
 def misread(compiler: fac.Input[fac.Virtual] = CC, output: fac.Output = fac.out("misread.txt")):
     fac.write_text(output, fac.read(compiler))
+
+
+@fac.task
+def announce():
+    print("announced")
