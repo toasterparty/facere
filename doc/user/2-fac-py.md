@@ -9,21 +9,21 @@ A rule is a function decorated with `@fac.rule`, and its signature declares what
 | `fac.Input`, `list[fac.Input]` | Inputs, the files or directories the rule reads |
 | `fac.OrderOnly`, `list[fac.OrderOnly]` | *(0.4)* Files or directories a rule's recipe may read, such as a generated header only some compiles include. They are built first, and a change to one's content makes the rule stale only once the recipe reports reading it through `fac.add_inputs`. A change to which paths the parameter holds always does |
 | `fac.Output`, `list[fac.Output]` | Outputs, the files or directories the rule writes. Every rule has at least one output, a file or a virtual output |
-| `fac.Input[fac.Virtual]`, `list[fac.Input[fac.Virtual]]` | *(planned)* Virtual outputs of a [store](./5-virtual-outputs.md) the rule reads, and [virtual sources](./5-virtual-outputs.md#virtual-sources), such as an S3 object |
-| `fac.Output[fac.Virtual]`, `list[fac.Output[fac.Virtual]]` | *(planned)* Virtual outputs of a store the rule writes |
+| `fac.Input[fac.Virtual]`, `list[fac.Input[fac.Virtual]]` | *(0.4)* Virtual outputs of a [store](./5-virtual-outputs.md) the rule reads, and [virtual sources](./5-virtual-outputs.md#virtual-sources), such as an S3 object |
+| `fac.Output[fac.Virtual]`, `list[fac.Output[fac.Virtual]]` | *(0.4)* Virtual outputs of a store the rule writes |
 | `str`, `list[str]` | A value that may look like a path, such as an entry a manifest lists, which the rule never reads as a file. *(planned)* `fac.Text` and `list[fac.Text]` take this role, and a plain `str` becomes a value like any other, so annotating for a type checker never switches off the check below |
-| `fac.Scope` | *(planned)* The [scope](./3-parameterization.md#configurations) a rule or task is defined in |
+| `fac.Scope` | *(0.4)* The [scope](./3-parameterization.md#configurations) a rule or task is defined in, or `None` for its `fac.py`'s own. A scope joins no fingerprint, so renaming one executes only the rules whose outputs move |
 | Anything else, or none | A value: data the rule uses that is not a file, such as a flag or a version string |
 
 Each parameter is filled from one of:
 
 - its default
 - a keyword argument to `@fac.rule`, which fills the parameter it names. *(planned)* `values={"name": value}` replaces this, so keyword arguments are only Facere's own options and a new option can never take over a parameter of the same name
-- *(0.2)* `each=`, a list of dicts, which defines one rule per dict, each key filling the parameter it names. Every rule it defines shares the function's name. [Parameterization](./3-parameterization.md) shows each of these at work.
+- *(0.2)* `each=`, a list of dicts, which defines one rule per dict, each key filling the parameter it names. Every rule it defines shares the function's name, which *(0.4)* a row's `fac.Scope` prefixes. [Parameterization](./3-parameterization.md) shows each of these at work.
 
 A default is read once, when `fac.py` loads, so a list default such as `titles: list[fac.Input] = TITLES` is safe here, though Python linters warn against one, as ruff's `B006` does.
 
-A rule's name on the command line is its function's name, less one trailing underscore, so `def import_` is named `import`. Pass `name=` to `@fac.rule` or `@fac.task` to choose another.
+A rule's name on the command line is its function's name, less one trailing underscore, so `def import_` is named `import`. Pass `name=` to `@fac.rule` or `@fac.task` to choose another. *(0.4)* A name holds only letters, digits, `_`, and `-`, since a dot joins the parts of a [dotted name](./4-multiple-fac-py.md#one-graph).
 
 The function's body is the rule's recipe. Facere executes it only when an output is needed and out of date, after creating each output's parent directory. Any exception it raises fails the rule, so an `assert` stops a bad result.
 
@@ -73,7 +73,7 @@ In a rule, a command reads an empty standard input and has no terminal to prompt
 | `stdin=`, `stdout=`, `stderr=` | Name a file to read standard input from or write a stream to. A file both `stdout=` and `stderr=` name gets both streams |
 | `env=` | Set environment variables over the inherited ones and those `fac.env` sets. `None` unsets a variable |
 | `cwd=` | Run in another directory, relative to the root. *(0.4)* Its output is framed by `fac: Entering directory` and `fac: Leaving directory` lines, as make prints them, so an editor resolves the relative paths in a tool's diagnostics |
-| `console=` *(0.4)* | Choose how the command meets the terminal: `fac.Console.LIVE` prints as it runs and may prompt, `AFTER` prints once the rule finishes, and `ON_FAILURE` prints only if the failure fails the recipe. A rule's commands default to `AFTER` and a task's to `LIVE`, and `fac.console(fac.Console.ON_FAILURE)`, called while `fac.py` loads, changes a rule's default. In 0.3, `quiet=True` hides the output of a command that succeeds |
+| `console=` *(0.4)* | Choose how the command meets the terminal: `fac.Console.LIVE` prints as it runs and may prompt, `AFTER` prints once the rule finishes, and `ON_FAILURE` prints only if the failure fails the recipe. A rule's commands default to `AFTER` and a task's to `LIVE`, and `fac.console(fac.Console.ON_FAILURE)`, called while `fac.py` loads, changes the default of the rules that file defines. In 0.3, `quiet=True` hides the output of a command that succeeds |
 | `timeout=` | Kill the command after that many seconds, failing the recipe |
 
 *(0.2)* `fac.env(LC_ALL="C")`, called while `fac.py` loads, sets a variable for every command, or unsets it with `None`. Calls may repeat a variable's value, but one that changes it fails, naming both calls. Unlike a variable inherited from your shell, it joins every rule's fingerprint, so changing it re-executes them.
@@ -85,6 +85,8 @@ A task is a function decorated with `@fac.task`, for work that must happen whene
 *(0.4)* A second `fac` on the same output directory waits for the first to finish, printing which one it waits for, so a task that keeps running, such as a server, calls `fac.give_lock()` to let the others in. Facere first checks that every output the invocation built is as its rule left it, and takes the lock back before any target after the task. From then on another `fac` may rebuild a file the task uses, which is what a server reloading on each build wants.
 
 *(0.2)* A task receives the arguments after `--` on the command line through a parameter annotated `fac.Args`, a tuple of strings. Without `--`, the parameter holds its default, or `()` when it has none.
+
+*(0.4)* `@fac.task` takes `each=` as `@fac.rule` does. No two tasks share a name, having no output to tell them apart, so each row carries a `fac.Scope` of its own, as in `fac debug.run` and `fac release.run`.
 
 ```python
 @fac.task
@@ -106,7 +108,7 @@ Facere compares content, never timestamps. A rule executes when any of these cha
 - a value the recipe receives, or a module constant or closure variable it reads, *(0.2)* a shared module's included. *(0.4)* A value counts by its content wherever `pickle` can take it apart, a dataclass, enum member, date, or compiled pattern included, and one it cannot, such as an open file or a lock, fails collection, as does `os.environ`, since the environment you inherit never counts. A function, class, or module counts by its name alone
 - *(0.4)* the number `fac.epoch(n)` sets in the root `fac.py`. The code a recipe calls, such as a helper in `fac.py`, a class, or a shared module, joins no fingerprint: after editing it in a way that changes what rules build, raise the epoch, which executes every rule once on every machine. [Best practices](./7-best-practices.md#hidden-inputs) shows how to keep such logic where a fingerprint sees it, so a project rarely needs the epoch
 - a variable `fac.env` sets *(0.2)*
-- one of its outputs, deleted or edited by hand, and *(planned)* a virtual output changed in or missing from its store
+- one of its outputs, deleted or edited by hand, and *(0.4)* a virtual output changed in or missing from its store
 
 *(0.4)* An input changed while its rule executes makes the rule execute again on the next `fac`, even where the change was undone, since the tool may have read it halfway. Where the same input changes during two executions in a row, as when a tool rewrites its own input, `fac` prints a warning naming the rule and the input. Comments, docstrings, and reformatting change nothing. A rule downstream executes only if an output it inputs comes out different. Facere cannot see what a recipe reads behind its back, such as an environment variable inherited from your shell or a file it never declared: [hidden inputs](./7-best-practices.md#hidden-inputs) lists each.
 

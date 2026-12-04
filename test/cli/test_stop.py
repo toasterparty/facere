@@ -111,7 +111,11 @@ def test_interrupt_at_a_rule_s_debugger_prints_the_output_that_waited_behind_it(
         stderr=subprocess.PIPE,
         text=True,
     )
+    assert process.stdin is not None
     try:
+        # The debugger runs this in the recipe's frame, which it reaches only once the terminal is held.
+        process.stdin.write("open(held, 'w').close()\n")
+        process.stdin.flush()
         wait_for(root / "build" / "other-done")
         process.send_signal(signal.SIGINT)
         status = process.wait(timeout=30)
@@ -131,11 +135,11 @@ def test_graceful_stop_lets_the_rule_executing_finish_and_starts_no_other(root: 
     wait_for(root / "build" / "started")
 
     process.send_signal(signal.SIGTERM)
-    (root / "go").touch()
     _, stderr = process.communicate(timeout=30)
 
     assert process.returncode == 143, stderr
     assert mask_elapsed(stderr) == "Stopped after <elapsed>. Executed 1 rule.\n"
+    assert (root / "build" / "slow.txt").read_text() == "slow"
     assert not (root / "build" / "after.txt").exists()
     assert closing_line(root) == "Finished in <elapsed>. Executed 1 rule. 1 output up to date."
 
@@ -151,7 +155,7 @@ def test_graceful_stop_passes_the_signal_to_the_command_a_taskis_running(root: P
 
     assert process.returncode == 143, stderr
     assert mask_elapsed(stderr) == (
-        "fac.py:29:2: note: stopped task 'serve'\nStopped after <elapsed>.\n"
+        "fac.py:31:2: note: stopped task 'serve'\nStopped after <elapsed>.\n"
     )
     assert not is_running(command_pid)
 
@@ -169,7 +173,7 @@ def test_graceful_stop_passes_the_signal_to_the_session_of_a_command_a_task_capt
 
     assert process.returncode == 143, stderr
     assert mask_elapsed(stderr) == (
-        "fac.py:43:2: note: stopped task 'serve_captured'\nStopped after <elapsed>.\n"
+        "fac.py:45:2: note: stopped task 'serve_captured'\nStopped after <elapsed>.\n"
     )
     assert (root / "build" / "terminated").exists()
     assert not is_running(command_pid)
@@ -274,7 +278,7 @@ def test_ctrl_break_stops_a_task_whose_command_ends_on_it(root: Path) -> None:
 
     assert process.returncode == 143, stderr
     assert mask_elapsed(stderr) == (
-        "fac.py:29:2: note: stopped task 'serve'\nStopped after <elapsed>.\n"
+        "fac.py:31:2: note: stopped task 'serve'\nStopped after <elapsed>.\n"
     )
     assert not is_running(command_pid)
 

@@ -14,9 +14,9 @@ These stay out of every fingerprint, so a change to one executes nothing until y
 - **Values filled on first use**, such as a `functools.cached_property`, which change a value's fingerprint when code at load time fills them.
 - **Programs.** No program a command launches joins the fingerprint, so upgrading a compiler executes nothing. Declare one as an input, as with `compiler: fac.Input = shutil.which("cc")`, or pin its version in a value. Either way, what it runs indirectly, such as `as` and `ld` behind `gcc`, and the shared libraries it loads, stay out.
 - **Files a rule writes but does not declare**, which Facere neither tracks nor rebuilds when edited by hand.
-- **What a store cannot see** *(planned)*. Facere sees a store's virtual outputs only through its own `read` and `stamp`, so a `read` that skips part of its file, or a `stamp` or a [virtual source](./5-virtual-outputs.md#virtual-sources)'s signature that misses a change, leaves that part or that change untracked.
+- **What a store cannot see** *(0.4)*. Facere sees a store's virtual outputs only through its own `read` and `stamp`, so a `read` that skips part of its file, or a `stamp` or a [virtual source](./5-virtual-outputs.md#virtual-sources)'s signature that misses a change, leaves that part or that change untracked.
 
-Three features bring narrower gaps of their own. A new file in a hidden directory, an output directory, or behind a linked directory, or one a command writes while Facere is executing recipes, can shadow a header that `fac.add_inputs` *(0.4)* recorded without making its rule stale, as can a new file a tool looked for and did not find, such as through `__has_include`. A file a recipe reports for the first time is checked for changes during that recipe *(0.4)*, which misses one made to a file outside your project, in a hidden directory, or behind a linked directory. *(0.4)* Facere skips reading a file whose size, timestamps, and inode match its last read, except a file that changed less than 2 seconds before the invocation that last read it, and a file on a network file system, any FUSE one, FAT, or exFAT, which it reads on every invocation. A network file system Facere takes for a local one, such as an overlay over NFS, can therefore hide an edit.
+Three features bring narrower gaps of their own. A new file in a hidden directory, an output directory, or behind a linked directory, or one written while a rule's recipe executes, can shadow a header that `fac.add_inputs` *(0.4)* recorded without making its rule stale, as can a new file a tool looked for and did not find, such as through `__has_include`. A file a recipe reports for the first time is checked for changes during that recipe *(0.4)*, which misses one made to a file outside your project, in a hidden directory, or behind a linked directory. *(0.4)* Facere skips reading a file whose size, timestamps, and inode match its last read, except a file that changed less than 2 seconds before the invocation that last read it, and a file on a network file system, any FUSE one, FAT, or exFAT, which it reads on every invocation. A network file system Facere takes for a local one, such as an overlay over NFS, can therefore hide an edit.
 
 Facere works the same whether or not a recipe reads one of these: a header stamped with `datetime.now()` in its recipe holds the time of the rule's last execution. To make a change execute the rule instead, read the value at module level, where it joins the fingerprint: `STAMP = datetime.now().isoformat()` then executes what reads it on every invocation, and `os.environ.get("FLAVOR")` whenever the variable changes. Pass a per-run value to a task after `--` *(0.2)*.
 
@@ -116,7 +116,7 @@ A rule downstream executes only when an output it inputs comes out different, so
 
 ## Rule granularity
 
-Write one rule per independent output and one per tool invocation. Facere re-executes a rule whole, so batching independent files re-executes them all when one changes. Splitting one invocation is worse: several rules each declaring one of its files all write every file, an undeclared race once they execute at once *(0.4)*. Batch only tools with a heavy startup, such as a JVM or Nuitka. Many small results that belong together, such as the rows of one table, stay one rule each as the virtual outputs of a [store](./5-virtual-outputs.md) *(planned)*, never one file each only to be tracked.
+Write one rule per independent output and one per tool invocation. Facere re-executes a rule whole, so batching independent files re-executes them all when one changes. Splitting one invocation is worse: several rules each declaring one of its files all write every file, an undeclared race once they execute at once *(0.4)*. Batch only tools with a heavy startup, such as a JVM or Nuitka. Many small results that belong together, such as the rows of one table, stay one rule each as the virtual outputs of a [store](./5-virtual-outputs.md) *(0.4)*, never one file each only to be tracked.
 
 ## Names for many rules
 
@@ -150,7 +150,7 @@ def install(lock: fac.Input = "package-lock.json", record: fac.Output = fac.out(
 
 ### Module-level code
 
-Module-level code runs on every invocation, `--list` and `--check` *(planned)* included, so a probe there costs its spawn each time. A rule's output read there holds the previous run's content, so the build lags one run behind, and fails on a fresh clone. To make a program count without a spawn, [declare it as an input](#hidden-inputs). To check its version, probe in a rule marked `always=True` *(0.4)* whose output its consumers input, so they execute only when the version changes, and a missing or old gcc fails every invocation that needs it:
+Module-level code runs on every invocation, `--list` and `--check` *(0.4)* included, so a probe there costs its spawn each time. A rule's output read there holds the previous run's content, so the build lags one run behind, and fails on a fresh clone. To make a program count without a spawn, [declare it as an input](#hidden-inputs). To check its version, probe in a rule marked `always=True` *(0.4)* whose output its consumers input, so they execute only when the version changes, and a missing or old gcc fails every invocation that needs it:
 
 ```python
 @fac.rule(always=True)
@@ -189,7 +189,7 @@ def proto(spec: fac.Input, source: fac.Output, header: fac.Output):
 
 ### Network access
 
-*(planned)* An ordinary rule with an unpinned download executes only when Facere would rebuild its output anyway, so the data stays as it was. Passing `sha256=` to `fac.fetch` pins it, and `always=True` fetches on every invocation, with its consumers executing again only when the bytes change. A store over HTTP *(planned)* asks for its stamp once in every build that needs its virtual outputs, so a stamp the server keeps cheap, such as a collection's ETag, costs least.
+*(planned)* An ordinary rule with an unpinned download executes only when Facere would rebuild its output anyway, so the data stays as it was. Passing `sha256=` to `fac.fetch` pins it, and `always=True` fetches on every invocation, with its consumers executing again only when the bytes change. A store over HTTP *(0.4)* asks for its stamp once in every build that needs its virtual outputs, again after each task the build executes, and once more at the end of a build that wrote to it, so a stamp the server keeps cheap, such as a collection's ETag, costs least.
 
 ### Minimum version
 

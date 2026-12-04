@@ -35,6 +35,10 @@ def test_help_documents_every_flag_and_exit_status_without_a_fac_py(tmp_path: Pa
         "--lock-timeout SECONDS",
         "--quiet",
         "--verbose",
+        "--list",
+        "--check",
+        "--inputs",
+        "--outputs",
         "--version",
         "--",
     )

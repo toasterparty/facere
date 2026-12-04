@@ -164,7 +164,7 @@ def _resolve_console(context: Context, recipe: Recipe, console: Console | None) 
     if console is not None and not isinstance(console, Console):
         raise TypeError(f"fac.run takes a fac.Console member as console=, not {console!r}")
     if console is None:
-        console = Console.LIVE if recipe.is_task else context.settings.console
+        console = Console.LIVE if recipe.is_task else recipe.console
     if console is not Console.LIVE:
         return Console.ON_FAILURE if context.is_quiet else console
     if not recipe.is_task and not context.has_terminal:

@@ -1,18 +1,24 @@
 """The decorators and helpers a fac.py calls to define rules and tasks."""
 
 import abc
+import copy
+import enum
 import errno
 import glob
 import os
 import posixpath
+import sys
 from collections.abc import Callable, Collection, Iterable, Mapping
+from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING, Annotated, Any, Protocol, TypeVar, overload
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, TypeVar, overload
 
 from facere._context import (
     Console,
     Context,
     Declaration,
+    FacPy,
+    GroupDeclaration,
     Kind,
     Location,
     Pool,
@@ -29,6 +35,8 @@ from facere._context import (
 )
 from facere._diagnostics import Diagnostic, FacereError, Note, find_caller_locations, override
 from facere._hash import UnhashableValueError, calc_value_digest
+from facere._match import validate_pattern
+from facere._names import TargetError, is_assignment, is_name_part, join_name, parse_target
 from facere._version import VERSION
 
 if TYPE_CHECKING:
@@ -128,6 +136,160 @@ class Virtual:
         return f"fac.Virtual({self.key!r}, {source})"
 
 
+class _Out(enum.Enum):
+    """The default of a scope's `out=`: a directory named as the scope is."""
+
+    NAME = enum.auto()
+
+
+@dataclass(frozen=True, slots=True)
+class Scope:
+    """A scope, as `fac.scope` returns it: a value naming a group of rules and tasks and their place in the output directory. A rule or task joins it through a parameter annotated `fac.Scope`, or `fac.Scope | None`, answering to the scope's name followed by its own.
+
+    `parts` holds the scope's name parts, from the outermost scope; `defaults` whether each of those scopes is a default, so its last is this scope's own; and `out_dir` the scope's directory relative to the output directory, or None for the output directory itself. Two scopes are equal when all three are.
+    """
+
+    parts: tuple[str, ...]
+    out_dir: str | None
+    defaults: tuple[bool, ...]
+
+    @property
+    def is_default(self) -> bool:
+        return self.defaults[-1]
+
+    def out(self, path: str = ".", suffix: str | None = None) -> str:
+        """Return the mirror of `path` inside the scope's output directory, with its suffix swapped for `suffix` when given, as `fac.out` does for the output directory.
+
+        `fac.scope("release").out("src/a.c", ".o")` is `build/release/src/a.o`. A path already inside the scope's output directory keeps its place, and one elsewhere in the output directory raises ValueError, since another scope's output is written as it is.
+        """
+        context = get_context("scope.out")
+        directory = context.out_dir
+        if self.out_dir is not None:
+            directory = posixpath.join(directory, self.out_dir)
+        relative = normalize(path, context.root)
+        if not is_within(relative, directory) and is_within(relative, context.out_dir):
+            raise ValueError(
+                f"scope '{join_name(self.parts)}' places paths in {directory}, and {relative} lies in the output directory outside it: pass that path directly"
+            )
+        return _place("scope.out", path, relative, directory, suffix)
+
+    def scope(
+        self, name: str, out: str | Literal[_Out.NAME] | None = _Out.NAME, default: bool = False
+    ) -> "Scope":
+        """Return the scope `name` inside this one, its output directory `out` inside this one's, as `fac.scope` takes them, so `fac.scope("server").scope("release")` places paths in `build/server/release`."""
+        return _nest(self, "scope.scope", name, out, default)
+
+    def group(self, name: str, *targets: str, default: bool = False) -> None:
+        """Name a group in this scope, as `fac.group` does in the directory scope, so `RELEASE.group("ci", "test", "lint")` answers to `release.ci`. Its targets still resolve relative to the calling fac.py's directory scope."""
+        _declare_group(self, "scope.group", name, targets, default)
+
+    @override
+    def __repr__(self) -> str:
+        return f"fac.scope({join_name(self.parts)!r})"
+
+
+def scope(
+    name: str, out: str | Literal[_Out.NAME] | None = _Out.NAME, default: bool = False
+) -> Scope:
+    """Return the scope `name`, one name part of letters, digits, `_`, and `-`, whose output directory is `out`, relative to the output directory, as in `RELEASE = fac.scope("release")`.
+
+    `out` defaults to `name`, so `RELEASE.out("src/a.c", ".o")` is `build/release/src/a.o`, and `out=None` keeps the output directory, for a scope that only names, such as one per service gathering its tasks. `default=True` makes the scope a default of the scope holding it. A rule or task whose parameter annotated `fac.Scope` holds the scope is defined in it, under the directory scope of its fac.py, so `fac release.cc` names the rows of `cc` holding `RELEASE`. Raises ValueError for a name that is no name part, and for an `out` that is empty, absolute, or holds `..`.
+    """
+    return _nest(None, "fac.scope", name, out, default)
+
+
+def _nest(
+    outer: Scope | None,
+    caller: str,
+    name: str,
+    out: str | Literal[_Out.NAME] | None,
+    default: bool,
+) -> Scope:
+    _validate_member(caller, name, default)
+    outer_dir = None if outer is None else outer.out_dir
+    out_dir = outer_dir
+    relative = name if out is _Out.NAME else out
+    if relative is not None:
+        out_dir = _join_out_dir(caller, outer_dir, relative)
+    parts = () if outer is None else outer.parts
+    defaults = () if outer is None else outer.defaults
+    return Scope((*parts, name), out_dir, (*defaults, default))
+
+
+def group(name: str, *targets: str, default: bool = False) -> None:
+    """Name a group of `targets`, each written as on the command line, in the directory scope of the fac.py calling it, so `fac.group("ci", "test", "lint")` makes `fac ci` build both.
+
+    Each target resolves once collection ends, relative to the calling fac.py's directory scope, so a group may name what any fac.py defines, other groups included, and builds what each target builds, in order, each definition once. `default=True` makes the group a default of the scope holding it. Call it while a fac.py loads. Raises ValueError for a name that is no name part, for no targets, and for a target the command line would reject.
+    """
+    _declare_group(None, "fac.group", name, targets, default)
+
+
+def _declare_group(
+    outer: Scope | None, caller: str, name: str, targets: tuple[str, ...], default: bool
+) -> None:
+    context, loading = _get_declaring(caller, "a group")
+    _validate_member(caller, name, default)
+    if not targets:
+        raise ValueError(f"{caller} takes one or more targets to name")
+    for target in targets:
+        _validate_group_target(caller, target)
+    location, origin = find_caller_locations(loading.path)
+    parts = () if outer is None else outer.parts
+    defaults = () if outer is None else outer.defaults
+    context.groups.append(
+        GroupDeclaration((*parts, name), (*defaults, default), targets, loading, location, origin)
+    )
+
+
+def _validate_member(caller: str, name: object, default: object) -> None:
+    """Raise for `caller` unless `name` is one name part and `default` a bool, as a scope or group takes them."""
+    if not isinstance(name, str) or not is_name_part(name):
+        raise ValueError(
+            f"{caller} takes a name of one or more letters, digits, _, and -, not {name!r}"
+        )
+    if not isinstance(default, bool):
+        raise TypeError(f"{caller} takes default=True or default=False, not {default!r}")
+
+
+def _get_declaring(caller: str, declared: str) -> tuple[Context, FacPy]:
+    """Return the context and the fac.py loading, raising RuntimeError for `caller`, which declares `declared`, while none loads."""
+    context = get_context(caller)
+    loading = context.loading
+    if loading is None:
+        raise RuntimeError(
+            f"{caller} works only while a fac.py loads, since {declared} made later joins no graph"
+        )
+    return context, loading
+
+
+def _validate_group_target(caller: str, target: object) -> None:
+    if not isinstance(target, str) or not target:
+        raise ValueError(f"{caller} takes each target as a non-empty str, not {target!r}")
+    if is_assignment(target):
+        raise ValueError(
+            f"{caller} takes targets as written on the command line, and {target!r} sets a variable"
+        )
+    try:
+        parse_target(target)
+    except TargetError as error:
+        raise ValueError(
+            f"{caller} takes targets as written on the command line, and {error}"
+        ) from None
+
+
+def _join_out_dir(caller: str, outer_dir: str | None, out: str) -> str | None:
+    """Return `out`, validated and normalized, inside `outer_dir`, both relative to the output directory, where None is the output directory itself."""
+    if not isinstance(out, str) or not out:
+        raise ValueError(f"{caller} takes out= as a relative path, or None, not {out!r}")
+    pure = PurePosixPath(out)
+    if pure.is_absolute() or os.path.isabs(out) or ".." in pure.parts:
+        raise ValueError(f"{caller} takes out= as a path inside the output directory, not {out!r}")
+    normalized = posixpath.normpath(out)
+    if normalized == ".":
+        return outer_dir
+    return normalized if outer_dir is None else posixpath.join(outer_dir, normalized)
+
+
 @overload
 def rule(fn: _F, /) -> _F: ...
 
@@ -157,7 +319,7 @@ def rule(
 ) -> _F | Callable[[_F], _F]:
     """Define rules from a function, returned unchanged.
 
-    The function's signature declares what each rule reads and writes: a parameter annotated `fac.Input` or `list[fac.Input]` holds the files or directories it reads, one annotated `fac.OrderOnly` or `list[fac.OrderOnly]` those it may read, one annotated `fac.Output` or `list[fac.Output]` files or directories it writes, one annotated `fac.Input[fac.Virtual]` or `fac.Output[fac.Virtual]`, alone or in a list, virtual outputs it reads or writes, the first also virtual sources, and any other parameter a value. `each=` takes an iterable of dicts, read once here, and defines one rule per dict, each key filling the parameter it names. Keyword arguments fill the parameters they name in every rule, and defaults fill the rest. `name=` replaces the function's name, less one trailing underscore, on the command line, and `default=True` builds the rules when `fac` gets no targets, in place of every rule. `always=True` executes the rules whenever a target reaches them, for what Facere can't see change, such as a program's version, while the rules downstream execute only when an output's content changed. `pool=` takes what `fac.pool` returned, and caps how many of the rules given that pool execute at once.
+    The function's signature declares what each rule reads and writes: a parameter annotated `fac.Input` or `list[fac.Input]` holds the files or directories it reads, one annotated `fac.OrderOnly` or `list[fac.OrderOnly]` those it may read, one annotated `fac.Output` or `list[fac.Output]` files or directories it writes, one annotated `fac.Input[fac.Virtual]` or `fac.Output[fac.Virtual]`, alone or in a list, virtual outputs it reads or writes, the first also virtual sources, one annotated `fac.Scope` the scope it is defined in, which joins no fingerprint, and any other parameter a value. `each=` takes an iterable of dicts, read once here, and defines one rule per dict, each key filling the parameter it names. Keyword arguments fill the parameters they name in every rule, and defaults fill the rest. `name=` replaces the function's name, less one trailing underscore, on the command line, and `default=True` builds the rules when `fac` gets no targets, in place of every rule. `always=True` executes the rules whenever a target reaches them, for what Facere can't see change, such as a program's version, while the rules downstream execute only when an output's content changed. `pool=` takes what `fac.pool` returned, and caps how many of the rules given that pool execute at once.
     """
     rows = None if each is None else tuple(each)
     return _declarator(
@@ -178,17 +340,28 @@ def task(fn: _F, /) -> _F: ...
 
 @overload
 def task(
-    *, name: str | None = None, default: bool = False, **values: object
+    *,
+    each: Iterable[dict[str, Any]] | None = None,
+    name: str | None = None,
+    default: bool = False,
+    **values: object,
 ) -> Callable[[_F], _F]: ...
 
 
 def task(
-    fn: _F | None = None, /, *, name: str | None = None, default: bool = False, **values: object
+    fn: _F | None = None,
+    /,
+    *,
+    each: Iterable[dict[str, Any]] | None = None,
+    name: str | None = None,
+    default: bool = False,
+    **values: object,
 ) -> _F | Callable[[_F], _F]:
-    """Define a task from a function, returned unchanged.
+    """Define tasks from a function, returned unchanged.
 
-    A task takes inputs and values only, and executes whenever a target reaches it, alone, after the rules that output its inputs, with its commands running `fac.Console.LIVE` by default. A parameter annotated `fac.Args` holds the arguments after `--` on the command line when the task is among the targets, else its default, else `()`. `name=`, `default=True`, and keyword arguments mean what they mean for `fac.rule`.
+    A task takes inputs and values only, and executes whenever a target reaches it, alone, after the rules that output its inputs, with its commands running `fac.Console.LIVE` by default. A parameter annotated `fac.Args` holds the arguments after `--` on the command line when the task is among the targets, else its default, else `()`. `each=`, `name=`, `default=True`, and keyword arguments mean what they mean for `fac.rule`, though no two tasks share a name, so each row of `each=` gives its task a `fac.Scope` of its own.
     """
+    rows = None if each is None else tuple(each)
     return _declarator(
         fn,
         is_task=True,
@@ -196,7 +369,7 @@ def task(
         is_default=default,
         is_always=False,
         pool=None,
-        rows=None,
+        rows=rows,
         values=values,
     )
 
@@ -207,16 +380,49 @@ def out(path: str = ".", suffix: str | None = None) -> str:
     `fac.out("src/a.c", ".o")` is `build/src/a.o`, and `fac.out()` is the output directory itself. A path already inside the output directory keeps its place.
     """
     context = get_context("fac.out")
-    relative = normalize(path, context.root)
-    if is_within(relative, context.out_dir):
-        mirrored = relative
+    return _place("fac.out", path, normalize(path, context.root), context.out_dir, suffix)
+
+
+def _place(caller: str, path: str, relative: str, directory: str, suffix: str | None) -> str:
+    """Return `relative`, which `path` normalizes to, mirrored inside `directory` unless it lies there already, with its suffix swapped for `suffix` when given."""
+    if is_within(relative, directory):
+        placed = relative
     elif is_outside_root(relative):
-        raise ValueError(f"fac.out takes a path under the root, not {path!r}")
+        raise ValueError(f"{caller} takes a path under the root, not {path!r}")
     else:
-        mirrored = posixpath.normpath(posixpath.join(context.out_dir, relative))
+        placed = posixpath.normpath(posixpath.join(directory, relative))
     if suffix is None:
-        return mirrored
-    return PurePosixPath(mirrored).with_suffix(suffix).as_posix()
+        return placed
+    return PurePosixPath(placed).with_suffix(suffix).as_posix()
+
+
+def here(path: str = ".") -> str:
+    """Return `path`, relative to the directory of the fac.py calling it, as a path relative to the root, so `fac.here("a.c")` in `lib/fac.py` is `lib/a.c`.
+
+    Call it in a fac.py while it loads. Raises RuntimeError anywhere else, since a shared module or a recipe has no directory of its own.
+    """
+    context = get_context("fac.here")
+    loading = context.loading
+    if loading is None or sys._getframe(1).f_code.co_filename != loading.path:
+        raise RuntimeError(
+            "fac.here works only in a fac.py while it loads, since a shared module or a recipe has no directory of its own"
+        )
+    # Raises for a path that is no str or is empty, which joining would let through.
+    normalize(path, context.root)
+    return normalize(os.path.join(os.path.dirname(loading.path), path), context.root)
+
+
+def exclude(*patterns: str) -> None:
+    """Keep each directory matching any of `patterns`, and everything in it, out of the walk that finds the fac.py files below the root, as `fac.exclude("vendor", "**/node_modules")` keeps out a vendored project shipping its own fac.py.
+
+    A pattern is relative to the root with `/`, in which `*` matches within one part of a path and `**`, as a whole part, any number of parts, while `?`, `[`, `]`, and `\\` raise ValueError. Call it while the root's fac.py loads, since that file loads first and decides which others load. `fac.sources` still lists the files of an excluded directory.
+    """
+    context, loading = _get_loading("fac.exclude")
+    if loading.path != context.fac_py:
+        raise RuntimeError(
+            "fac.exclude works only in the root's fac.py, since the root's fac.py loads first and decides which others load"
+        )
+    context.exclusions.extend([validate_pattern("fac.exclude", pattern) for pattern in patterns])
 
 
 def pool(size: int) -> Pool:
@@ -269,7 +475,7 @@ def add_inputs(paths: Iterable[str]) -> None:
 
 
 def write(output: Virtual, value: object) -> None:
-    """Set `output`, a virtual output the running rule's recipe declares, to `value`, replacing what an earlier call set. Facere writes it to its store once the batch of rules ends.
+    """Set `output`, a virtual output the running rule's recipe declares, to a deep copy of `value`, replacing what an earlier call set, so the recipe may go on changing `value`. Facere writes it to its store once the batch of rules ends.
 
     Raises TypeError for a value Facere can't hash, and ValueError for a virtual output the rule doesn't declare.
     """
@@ -286,11 +492,11 @@ def write(output: Virtual, value: object) -> None:
         raise TypeError(
             f"fac.write got a value of type {error.type_name}, which Facere can't hash, since {error.reason}"
         ) from None
-    recipe.values[key] = (value, digest)
+    recipe.values[key] = (copy.deepcopy(value), digest)
 
 
 def read(virtual_input: Virtual) -> Any:  # noqa: ANN401 - a fac.Virtual carries no value type
-    """Return the value of `virtual_input`, a virtual output the running rule's recipe declares as an input: as a rule wrote it earlier in the invocation, as its store returned it earlier, or else as its store's `read` returns it now.
+    """Return a deep copy of the value of `virtual_input`, a virtual output the running rule's recipe declares as an input, which the recipe may change: as a rule wrote it earlier in the invocation, as its store returned it earlier, or else as its store's `read` returns it now.
 
     Raises ValueError for a virtual source, whose content Facere knows only by its signature, and for a virtual output the rule doesn't declare.
     """
@@ -306,7 +512,7 @@ def read(virtual_input: Virtual) -> Any:  # noqa: ANN401 - a fac.Virtual carries
             f"fac.read got {virtual_input!r}, which the rule declares as no fac.Input[fac.Virtual]"
         )
     assert recipe.read_virtual_cb is not None
-    return recipe.read_virtual_cb(key)
+    return copy.deepcopy(recipe.read_virtual_cb(key))
 
 
 def _validate_virtual(caller: str, virtual: object) -> Virtual:
@@ -330,11 +536,11 @@ def write_text(path: str, text: str) -> None:
 def env(**variables: str | None) -> None:
     """Set each variable for every command this invocation runs, or unset it when `None`, and join them all to every rule's fingerprint.
 
-    Call it while fac.py loads, as in `fac.env(LC_ALL="C", CPATH=None)`. Calls may repeat a variable's value but never change it, and `env=` to `fac.run` overrides them for one command.
+    Call it while a fac.py loads, as in `fac.env(LC_ALL="C", CPATH=None)`. A call in any fac.py sets the variable for the whole project, so calls, in one file or several, may repeat a variable's value but never change it, and `env=` to `fac.run` overrides them for one command.
     """
-    context = _get_loading_context("fac.env")
+    context, loading = _get_loading("fac.env")
     settings = context.settings
-    location, _ = find_caller_locations(context.fac_py)
+    location, _ = find_caller_locations(loading.path)
     for name, value in variables.items():
         if value is not None and not isinstance(value, str):
             raise TypeError(
@@ -356,13 +562,17 @@ def env(**variables: str | None) -> None:
 def epoch(number: int) -> None:
     """Join `number`, a whole number from 0, to every rule's fingerprint, so raising it executes every rule once, on every machine that builds the commit.
 
-    Call it while the root's fac.py loads, as in `fac.epoch(1)`, and raise it where an edit to code a recipe calls, such as a helper, a class, or a shared module, which no fingerprint holds, changes what rules build. Without a call the epoch is 0. Calls may repeat the number but never change it.
+    Call it while the root's fac.py loads, as in `fac.epoch(1)`, and raise it where an edit to code a recipe calls, such as a helper, a class, or a shared module, which no fingerprint holds, changes what rules build. Without a call the epoch is 0. Calls may repeat the number but never change it. Raises RuntimeError in any other fac.py, since the epoch joins every rule's fingerprint.
     """
-    context = _get_loading_context("fac.epoch")
+    context, loading = _get_loading("fac.epoch")
+    if loading.path != context.fac_py:
+        raise RuntimeError(
+            "fac.epoch works only in the root's fac.py, since the epoch joins every rule's fingerprint"
+        )
     if isinstance(number, bool) or not isinstance(number, int) or number < 0:
         raise ValueError(f"fac.epoch takes a whole number from 0, not {number!r}")
     settings = context.settings
-    location, _ = find_caller_locations(context.fac_py)
+    location, _ = find_caller_locations(loading.path)
     earlier = settings.epoch_location
     if earlier is not None and settings.epoch != number:
         raise _build_reset_error(
@@ -377,26 +587,27 @@ def epoch(number: int) -> None:
 
 
 def console(mode: Console) -> None:
-    """Make `mode`, a fac.Console member, the default for the commands of every rule, as in `fac.console(fac.Console.ON_FAILURE)` for a project whose tools print only noise when they succeed.
+    """Make `mode`, a fac.Console member, the default for the commands of every rule the calling fac.py defines, as in `fac.console(fac.Console.ON_FAILURE)` for a project whose tools print only noise when they succeed.
 
-    Call it while fac.py loads. An explicit `console=` to `fac.run` overrides it, and a task's commands keep `LIVE`. Calls may repeat the mode but never change it.
+    Call it while a fac.py loads. An explicit `console=` to `fac.run` overrides it, and a task's commands keep `LIVE`. Calls in one fac.py may repeat the mode but never change it, while each fac.py sets its own.
     """
-    context = _get_loading_context("fac.console")
+    context, loading = _get_loading("fac.console")
     if not isinstance(mode, Console):
         raise TypeError(f"fac.console takes a fac.Console member, not {mode!r}")
     settings = context.settings
-    location, _ = find_caller_locations(context.fac_py)
-    earlier = settings.console_location
-    if earlier is not None and settings.console is not mode:
+    location, _ = find_caller_locations(loading.path)
+    earlier = settings.console_locations.get(loading.relative)
+    current = settings.consoles.get(loading.relative)
+    if earlier is not None and current is not None and current is not mode:
         raise _build_reset_error(
             "fac.console",
             location,
             mode.name,
-            settings.console.name,
+            current.name,
             Note(earlier, "fac.console sets the default here"),
         )
-    settings.console = mode
-    settings.console_location = earlier or location
+    settings.consoles[loading.relative] = mode
+    settings.console_locations[loading.relative] = earlier or location
 
 
 def sources(*patterns: str) -> list[str]:
@@ -417,7 +628,8 @@ def minimum_version(version: str) -> None:
         return
     shown_required, shown_running = _format_versions(required, running)
     context = find_context()
-    location, _ = find_caller_locations(context.fac_py if context else None)
+    loading = context.loading if context else None
+    location, _ = find_caller_locations(loading.path if loading else None)
     raise FacereError(
         Diagnostic(
             location,
@@ -433,6 +645,15 @@ def _get_loading_context(caller: str) -> Context:
             f"{caller} works only while fac.py loads, since a recipe that calls it reads what no fingerprint holds"
         )
     return context
+
+
+def _get_loading(caller: str) -> tuple[Context, FacPy]:
+    """Return the context and the fac.py loading, raising RuntimeError for `caller` while none loads."""
+    context = _get_loading_context(caller)
+    assert context.loading is not None, (
+        "only a loading fac.py runs the project's code during collection"
+    )
+    return context, context.loading
 
 
 def _build_reset_error(
@@ -496,10 +717,12 @@ def _declarator(
     values: dict[str, object],
 ) -> _F | Callable[[_F], _F]:
     def declare(fn: _F) -> _F:
-        context = get_context("@fac.task" if is_task else "@fac.rule")
-        location, origin = find_caller_locations(context.fac_py)
+        caller = "@fac.task" if is_task else "@fac.rule"
+        context, loading = _get_declaring(caller, "a definition")
+        location, origin = find_caller_locations(loading.path)
         context.declarations.append(
             Declaration(
+                fac_py=loading,
                 is_task=is_task,
                 fn=fn,
                 name=name,

@@ -118,6 +118,48 @@ MUTANTS = {
         "    cached_root = os.path.dirname(",
         "    return\n    cached_root = os.path.dirname(",
     ),
+    "interrupt-keeps-starting": (
+        "_build.py",
+        "            self._is_interrupted = True\n            self.engine.stop()\n",
+        "            self._is_interrupted = True\n",
+    ),
+    "stop-starts-new-jobs": (
+        "_build.py",
+        "                if signals.is_stop_requested:\n                    engine.stop()",
+        "                if False:\n                    engine.stop()",
+    ),
+    "stop-drops-running": (
+        "_engine.py",
+        "        if status is Status.FAILED:\n            self._fail(step)\n            return",
+        "        if status is Status.FAILED or self._has_stopped:\n"
+        "            self._fail(step)\n"
+        "            return",
+    ),
+    "stop-goes-on": (
+        "_build.py",
+        "        if self.invocation.signals.is_stop_requested or self._is_aborted:",
+        "        if self._is_aborted:",
+    ),
+    "failure-goes-on": (
+        "_build.py",
+        "        return self.invocation.keep_going or not self.failed",
+        "        return True",
+    ),
+    "keep-going-skips-batches": (
+        "_build.py",
+        "        return self.invocation.keep_going or not self.failed",
+        "        return not self.failed",
+    ),
+    "task-runs-after-failure": (
+        "_build.py",
+        "        return all(\n            step in self.succeeded",
+        "        return True or all(\n            step in self.succeeded",
+    ),
+    "batches-share-collection": (
+        "_build.py",
+        "        project = invocation.collect_cb()",
+        "        invocation.collect_cb()",
+    ),
 }
 
 

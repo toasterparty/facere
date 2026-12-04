@@ -1,6 +1,8 @@
 """A family of small generated Facere projects: the files one renders to, and what each of its rules depends on.
 
-Four rule functions chain. `generate` writes one header per row. `compile` expands the headers each source includes, searching directories in order as a compiler does and reporting what it finds. It orders after the generated headers, whose paths join its fingerprint, and in some projects never names that parameter, searching their directory instead. `link` joins the objects with a directory of notes into two outputs, and `stamp` runs a tool over the first. `compile` and `link` fail where a file they read holds FAIL_TEXT, printing `failed` and their row's id first. Their recipes call helper functions spread over fac.py and two shared modules, each function returning its text with a tag that shows everything its output depends on, so a stale output differs from a fresh one in its bytes. A fingerprint holds only a recipe's own code, so the oracle raises the project's epoch wherever an edit changes what a helper adds.
+Four rule functions chain. `generate` writes one header per row. `compile` expands the headers each source includes, searching directories in order as a compiler does and reporting what it finds. It orders after the generated headers, whose paths join its fingerprint, and in some projects never names that parameter, searching their directory instead. `link` joins the objects with a directory of notes into two outputs, and `stamp` runs a tool over the first. `compile` and `link` fail where a file they read holds FAIL_TEXT, printing `failed` and their row's id first, and in some projects leaving each output holding HALF_TEXT. Their recipes call helper functions spread over fac.py and two shared modules, each function returning its text with a tag that shows everything its output depends on, so a stale output differs from a fresh one in its bytes. A fingerprint holds only a recipe's own code, so the oracle raises the project's epoch wherever an edit changes what a helper adds.
+
+Each recipe asks for the signal SIGNAL_VARIABLE arms for its row before writing: a graceful stop, or an interrupt that leaves its outputs holding HALF_TEXT. The task TASK, which inputs one output or none, copies the output directory to SNAPSHOT, then applies the edits staged under STAGED, as a person editing the project between two batches would, and prints `task` and its name.
 """
 
 from __future__ import annotations
@@ -38,6 +40,21 @@ INITIAL_TEXT = "nil"
 """What every file holds at first, apart from TEXTS so that no first write leaves a file as it was."""
 FAIL_TEXT = "die"
 """What a file holds where the recipe reading it must fail, as long as TEXTS so that a stat shows the edit only by its times."""
+HALF_TEXT = "half"
+"""What a failed or interrupted recipe leaves in each of its outputs."""
+SIGNAL_VARIABLE = "ORACLE_SIGNAL"
+"""The environment variable arming a signal: `stop` or `interrupt`, a space, and the id the row's recipe prints."""
+TASK = "apply"
+STAGED = "../staged"
+MANIFEST = f"{STAGED}/manifest"
+"""What TASK applies, a line per edit: a staged file's name, a tab, and the path it moves to, or `-`, a tab, and a path to remove."""
+SNAPSHOT = "../snapshot"
+TASK_INPUTS = ("app.txt", "stamp.txt", None)
+"""The output TASK inputs, which every member declares, or None for no input."""
+LASTING_OUTPUTS = ("app.txt", "app.map", "stamp.txt")
+"""The outputs every member declares whatever its edits, which a target after TASK can name."""
+OPEN_GAPS: dict[str, str] = {}
+"""Staleness bugs the oracle found that Facere still has, by name, each with its agenda item. The machine generates no edit that would show one, and `test_open_gaps.py` reproduces each by hand, so delete an entry once its fix lands."""
 ENVS: tuple[dict[str, str | None], ...] = (
     {"ORACLE_MARK": "a"},
     {"ORACLE_MARK": "b"},
@@ -49,10 +66,10 @@ _T = TypeVar("_T")
 
 
 VALUES: tuple[object, ...] = (
+    False,
     1,
     True,
     0,
-    False,
     1.0,
     "1",
     b"1",
@@ -67,7 +84,7 @@ VALUES: tuple[object, ...] = (
 _PRELUDES = {
     "base": "import functools\n",
     "lib": "import functools\n\nimport base\n",
-    "fac": "import functools\nimport os\nimport posixpath\nimport sys\n\nimport base\nimport lib\n\nimport facere as fac\n",
+    "fac": "import _thread\nimport functools\nimport os\nimport posixpath\nimport shutil\nimport signal\nimport sys\n\nimport base\nimport lib\n\nimport facere as fac\n",
 }
 _TRACED = """
 def traced(fn):
@@ -79,15 +96,56 @@ def traced(fn):
 """
 _FAC_HELPERS = f"""
 FAIL_TEXT = {FAIL_TEXT!r}
+HALF_TEXT = {HALF_TEXT!r}
+SIGNAL_VARIABLE = {SIGNAL_VARIABLE!r}
+MANIFEST = {MANIFEST!r}
+STAGED = {STAGED!r}
+SNAPSHOT = {SNAPSHOT!r}
 SEARCH = {list(SEARCH)!r}
 SDK = {SDK!r}
+OUT = posixpath.dirname(fac.out("stamp.txt"))
 GENERATED_DIRECTORY = fac.out("gen")
 SOURCES = fac.sources("src/*.txt")
 OBJECTS = [fac.out(source, ".o") for source in SOURCES]
 
 
+def fail(outputs, message):
+    for output in outputs if LEAVES_HALF else ():
+        fac.write_text(output, HALF_TEXT)
+    raise ValueError(message)
+
+
+# A stop calls the handler SIGTERM runs, so the stop is asked for before the recipe returns. An interrupt ends the
+# recipe by killing the command it then runs.
+def check_signal(row, outputs):
+    kind, _, armed = os.environ.get(SIGNAL_VARIABLE, "").partition(" ")
+    if armed != row:
+        return
+    del os.environ[SIGNAL_VARIABLE]
+    if kind == "stop":
+        signal.getsignal(getattr(signal, "SIGBREAK", signal.SIGTERM))(signal.SIGTERM, None)
+        return
+    for output in outputs:
+        fac.write_text(output, HALF_TEXT)
+    _thread.interrupt_main()
+    fac.run(sys.executable, "-I", "-S", "-c", "import time; time.sleep(30)")
+
+
+def apply_staged():
+    shutil.copytree(OUT, SNAPSHOT)
+    with open(MANIFEST, encoding="utf-8") as file:
+        edits = [line.split("\\t") for line in file.read().splitlines()]
+    for staged, path in edits:
+        if staged == "-":
+            if os.path.exists(path):
+                os.remove(path)
+            continue
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        os.replace(f"{{STAGED}}/{{staged}}", path)
+
+
 # Searches `generated`, the generated headers, or where None, their directory.
-def expand(source, generated):
+def expand(source, generated, target):
     lines = []
     for line in fac.read_text(source).splitlines():
         name = line.removeprefix("#include ")
@@ -104,17 +162,17 @@ def expand(source, generated):
         fac.add_inputs([found])
         lines.append(fac.read_text(found))
     if FAIL_TEXT in lines:
-        print("failed", fac.out(source, ".o"))
-        raise ValueError(f"{{source}} reads {{FAIL_TEXT!r}}")
+        print("failed", target)
+        fail([target], f"{{source}} reads {{FAIL_TEXT!r}}")
     return "\\n".join(lines)
 
 
-def join(objects, notes):
+def join(objects, notes, outputs):
     paths = [*objects, *(f"{{notes}}/{{name}}" for name in sorted(os.listdir(notes)))]
     texts = [fac.read_text(path) for path in paths]
     if FAIL_TEXT in texts:
         print("failed link")
-        raise ValueError(f"{{notes}} holds {{FAIL_TEXT!r}}")
+        fail(outputs, f"{{notes}} holds {{FAIL_TEXT!r}}")
     return "\\n".join(texts)
 """
 _STAMP = """
@@ -124,6 +182,7 @@ def stamp(
     source: fac.Input = fac.out("app.txt"),
     target: fac.Output = fac.out("stamp.txt"),
 ) -> None:
+    check_signal("stamp", [target])
     fac.run(sys.executable, "-I", "-S", tool, source, target)
     print("ran stamp")
 """
@@ -215,7 +274,7 @@ class Code:
 class Project:
     """One member of the family, which the oracle's edits change in place.
 
-    `headers` maps each header a person wrote, as a path relative to the root in one of the HEADER_DIRECTORIES, to its text, and `generated` each header name `generate` writes to its row's value. `executables` holds the rendered paths whose executable bit is set, `names_order_only` says whether `compile` names its parameter listing the generated headers, and `epoch` is what the root's fac.py passes `fac.epoch`.
+    `headers` maps each header a person wrote, as a path relative to the root in one of the HEADER_DIRECTORIES, to its text, and `generated` each header name `generate` writes to its row's value. `executables` holds the rendered paths whose executable bit is set, `names_order_only` says whether `compile` names its parameter listing the generated headers, `epoch` is what the root's fac.py passes `fac.epoch`, `task_input` is one of TASK_INPUTS, and `leaves_half` says whether a failing recipe leaves its outputs holding HALF_TEXT or untouched.
     """
 
     helpers: dict[str, Code]
@@ -236,6 +295,8 @@ class Project:
     executables: set[str] = field(default_factory=set)
     names_order_only: bool = True
     epoch: int = 0
+    task_input: str | None = None
+    leaves_half: bool = True
 
     def render(self) -> dict[str, File]:
         """Return the project's files by path relative to the root, with `/`."""
@@ -313,6 +374,13 @@ class Project:
             include_names=frozenset(),
         )
         return rows
+
+    def find_task_needs(self, rows: dict[str, Row]) -> frozenset[str]:
+        """Return the ids of the rows TASK needs built before it, of those `calc_rows` returns."""
+        if self.task_input is None:
+            return frozenset()
+        row_id = next(row_id for row_id, row in rows.items() if self.task_input in row.outputs)
+        return rows[row_id].needs | {row_id}
 
     def find_include(self, name: str) -> str | None:
         """Return the header `#include NAME` resolves to: a path relative to the root, or to the output directory for a generated one."""
@@ -464,6 +532,7 @@ class Project:
         lines += [f"{name} = {self.constants[module, name]!r}" for name in CONSTANTS]
         if module == "fac":
             lines.append(f"fac.epoch({self.epoch})")
+            lines.append(f"LEAVES_HALF = {self.leaves_half!r}")
             if self.env:
                 lines.append(f"fac.env(**{self.env!r})")
             lines.append(_FAC_HELPERS)
@@ -471,8 +540,19 @@ class Project:
             if helper.module == module:
                 lines += ["", *self._render_helper(helper)]
         if module == "fac":
-            lines += [*self._render_rules(), _STAMP]
+            lines += [*self._render_rules(), _STAMP, *self._render_task()]
         return "\n".join(lines) + "\n"
+
+    def _render_task(self) -> list[str]:
+        parameters = (
+            "" if self.task_input is None else f"seen: fac.Input = fac.out({self.task_input!r})"
+        )
+        return [
+            "@fac.task",
+            f"def {TASK}({parameters}) -> None:",
+            "    apply_staged()",
+            f'    print("task", {TASK!r})',
+        ]
 
     def _render_helper(self, helper: Code) -> list[str]:
         name = helper.name
@@ -558,24 +638,27 @@ class Project:
                 '""',
                 ("value",),
             ),
+            "    check_signal(target, [target])",
             "    fac.write_text(target, text)",
             '    print("ran", target)',
             f"@fac.rule(each=[{compile_row} for source in SOURCES], flag={self.flag!r})",
             *self._render_function(
                 compile_,
                 f"def {compile_.name}(source: fac.Input, target: fac.Output, value: object, flag: object, headers: list[fac.OrderOnly] = GENERATED) -> None:",
-                "expand(source, headers)" if self.names_order_only else "expand(source, None)",
+                f"expand(source, {'headers' if self.names_order_only else 'None'}, target)",
                 ("value", "flag"),
             ),
+            "    check_signal(target, [target])",
             "    fac.write_text(target, text)",
             '    print("ran", target)',
             "@fac.rule",
             *self._render_function(
                 link,
                 f'def {link.name}(objects: list[fac.Input] = OBJECTS, notes: fac.Input = "notes", first: fac.Output = fac.out({first!r}), second: fac.Output = fac.out({second!r}), level: object = {self.level!r}) -> None:',
-                "join(objects, notes)",
+                "join(objects, notes, [first, second])",
                 ("level",),
             ),
+            '    check_signal("link", [first, second])',
             "    fac.write_text(first, text)",
             "    fac.write_text(second, text.upper())",
             '    print("ran link")',
@@ -619,6 +702,10 @@ def projects(draw: st.DrawFn) -> Project:
     for name in SOURCE_NAMES[: draw(st.integers(1, 2))]:
         project.sources[name] = Source(INITIAL_TEXT, draw(subsets(resolvable)))
     project.names_order_only = draw(st.booleans())
+    project.task_input = draw(st.sampled_from(TASK_INPUTS))
+    # Only where a failing recipe leaves its outputs alone does a record it wrongly kept show, since changed outputs
+    # make the rule execute again anyway.
+    project.leaves_half = draw(st.booleans())
     return project
 
 

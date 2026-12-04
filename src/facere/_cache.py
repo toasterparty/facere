@@ -164,6 +164,13 @@ class HashCache:
             self._removed = set()
         return changes
 
+    def drop_unseen(self) -> None:
+        """Drop the entry of each path the session saw nothing of. Call it once the session reached every rule, so the entries left are the files the project still reaches."""
+        with self._lock:
+            unseen = [path for path in self._entries if path not in self._seen]
+            for path in unseen:
+                self._forget(path)
+
     def _keep(self, path: str, hashed: Hashed, look: Look) -> Hashed:
         """Keep `hashed` as what the session saw of `path` as `look` asks, and return what the session now saw, or `hashed` for a CHECK. Each look is one dict operation, which a dict makes atomic with or without the GIL, so two threads looking FIRST at one unseen path agree."""
         if look is Look.FIRST:

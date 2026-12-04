@@ -1,0 +1,5 @@
+# wall
+. floor
+~ water
+$ coin
+@ start

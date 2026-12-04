@@ -47,12 +47,22 @@ class Location:
 
 
 @dataclass(frozen=True, slots=True)
+class FacPy:
+    """A fac.py the invocation loads: `path` absolute, `relative` to the root with `/`, as `lib/fac.py`, and `scope` the name parts of its directory, `()` for the root's, or None where a directory on its path gives no name part."""
+
+    path: str
+    relative: str
+    scope: tuple[str, ...] | None
+
+
+@dataclass(frozen=True, slots=True)
 class Declaration:
     """One application of @fac.rule or @fac.task, as the decorator received it.
 
-    `location` is the innermost line of the root's fac.py that led to it, and `origin` the decorator's own line, which differs when a module declared it.
+    `fac_py` is the fac.py loading when the decorator ran, `location` the innermost line of it that led to the declaration, and `origin` the decorator's own line, which differs when a module declared it.
     """
 
+    fac_py: FacPy
     is_task: bool
     fn: Callable[..., object]
     name: str | None
@@ -61,6 +71,17 @@ class Declaration:
     pool: object
     rows: tuple[object, ...] | None
     values: dict[str, object]
+    location: Location
+    origin: Location
+
+
+class GroupDeclaration(NamedTuple):
+    """One call of fac.group or scope.group: the group's name `parts`, from the outermost scope holding it, and whether each part is a default of the scope holding it, as fac.Scope's `defaults` are, so the last is the group's own; its `targets` as typed on the command line; and the `fac_py` loading, at `location`, its innermost line that led to the call, and `origin`, the call's own line, as a Declaration has them."""
+
+    parts: tuple[str, ...]
+    defaults: tuple[bool, ...]
+    targets: tuple[str, ...]
+    fac_py: FacPy
     location: Location
     origin: Location
 
@@ -92,6 +113,7 @@ class Recipe:
     exempt: frozenset[str]
     shared_modules: frozenset[str]
     output_keys: Container[str]
+    console: Console
     reported: set[str] = field(default_factory=set)
     reported_keys: set[str] = field(default_factory=set)
     reported_names: set[str] = field(default_factory=set)
@@ -127,11 +149,11 @@ class Recipe:
 
 
 class Settings:
-    """What fac.env, fac.epoch, and fac.console set while the fac.py loaded, each with where the first call setting it was: `env` and `env_locations` by variable, `epoch` else 0, and `console`, the default for rules' commands, else AFTER."""
+    """What fac.env, fac.epoch, and fac.console set while the fac.py files loaded, each with where the first call setting it was: `env` and `env_locations` by variable, `epoch` else 0, and `consoles` and `console_locations` by FacPy.relative, the default for the commands of the rules that file defines, else AFTER."""
 
     __slots__ = (
-        "console",
-        "console_location",
+        "console_locations",
+        "consoles",
         "env",
         "env_locations",
         "epoch",
@@ -143,8 +165,8 @@ class Settings:
         self.env_locations: dict[str, Location] = {}
         self.epoch = 0
         self.epoch_location: Location | None = None
-        self.console = Console.AFTER
-        self.console_location: Location | None = None
+        self.consoles: dict[str, Console] = {}
+        self.console_locations: dict[str, Location] = {}
 
 
 class _Threads(threading.local):
@@ -157,7 +179,7 @@ class _Threads(threading.local):
 class Context:
     """What one invocation shares.
 
-    `is_loading` holds while a fac.py loads. `task` is the task executing, which executes alone, so any thread without a recipe of its own acts for it. `has_terminal` says whether Facere's stdin and stderr are both terminals, so a rule's command may run `LIVE`. `window_size` is the terminal's rows and columns where Facere's stderr is a terminal a rule's command may be given one like, else None. `output` is Facere's own streams while a build runs. `give_lock_cb` gives the output directory's lock on a task's request. `observed` gathers what the invocation observed where it is a cycle of a watch, else None.
+    `fac_py` is the root's fac.py. `is_loading` holds while collection finds and loads the fac.py files, and `loading` is the one executing. `exclusions` holds the parts of each pattern fac.exclude gave. `task` is the task executing, which executes alone, so any thread without a recipe of its own acts for it. `has_terminal` says whether Facere's stdin and stderr are both terminals, so a rule's command may run `LIVE`. `window_size` is the terminal's rows and columns where Facere's stderr is a terminal a rule's command may be given one like, else None. `output` is Facere's own streams while a build runs. `give_lock_cb` gives the output directory's lock on a task's request. `observed` gathers what the invocation observed where it is a cycle of a watch, else None.
     """
 
     root: str
@@ -168,8 +190,11 @@ class Context:
     has_terminal: bool
     commands: "Commands"
     declarations: list[Declaration] = field(default_factory=list)
+    groups: list[GroupDeclaration] = field(default_factory=list)
     settings: Settings = field(default_factory=Settings)
     is_loading: bool = False
+    loading: FacPy | None = None
+    exclusions: list[tuple[str, ...]] = field(default_factory=list)
     task: Recipe | None = None
     window_size: tuple[int, int] | None = None
     output: "Output | None" = None
@@ -256,9 +281,12 @@ class Context:
                 self._executing[:] = [other for other in self._executing if other is not recipe]
 
     def forget_collection(self) -> None:
-        """Drop what loading the fac.py declared, before loading it again."""
+        """Drop what loading the fac.py files declared, before loading them again."""
         self.declarations.clear()
+        self.groups.clear()
         self.settings = Settings()
+        self.exclusions.clear()
+        self.loading = None
 
 
 _current: Context | None = None

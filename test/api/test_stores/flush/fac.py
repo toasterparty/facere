@@ -14,7 +14,7 @@ def load(path):
 
 
 class Log:
-    """Values kept as one JSON object in a file, noting each method call in calls.txt. Its stamp never changes, and its update drops every value it is not given where the root holds `drop-update`."""
+    """Values kept as one JSON object in a file, noting each method call in calls.txt. Its stamp never changes, and its update raises where the root holds `raise-update` and drops every value it is not given where it holds `drop-update`."""
 
     def __init__(self, path):
         self.path = path
@@ -29,6 +29,8 @@ class Log:
 
     def update(self, changed):
         note_call("log.update")
+        if os.path.exists("raise-update"):
+            raise RuntimeError("update refused")
         held = {} if os.path.exists("drop-update") else load(self.path)
         fac.write_text(self.path, json.dumps({**held, **changed}))
 
@@ -73,3 +75,45 @@ def shout(table: fac.Input = fac.out("table.txt"), output: fac.Output = fac.out(
 def broken(output: fac.Output[fac.Virtual] = fac.Virtual("c", store=LOG)):
     fac.write(output, "gamma")
     raise RuntimeError("broken")
+
+
+@fac.rule
+def pair(
+    note: fac.Output[fac.Virtual] = fac.Virtual("p", store=LOG),
+    row: fac.Output[fac.Virtual] = fac.Virtual("p", store=TABLE),
+):
+    fac.write(note, "pair")
+    fac.write(row, "pair")
+
+
+class Jammed(fac.FileStore):
+    """A FileStore whose write always raises."""
+
+    def read(self):
+        return {}
+
+    def write(self, rows):
+        raise RuntimeError("jammed")
+
+
+LEFT = Jammed(fac.out("left.txt"))
+RIGHT = Jammed(fac.out("right.txt"))
+
+
+@fac.rule
+def left(output: fac.Output[fac.Virtual] = fac.Virtual("l", store=LEFT)):
+    fac.write(output, "left")
+
+
+@fac.rule
+def right(output: fac.Output[fac.Virtual] = fac.Virtual("r", store=RIGHT)):
+    fac.write(output, "right")
+
+
+@fac.rule
+def join(
+    left: fac.Input = fac.out("left.txt"),
+    right: fac.Input = fac.out("right.txt"),
+    output: fac.Output = fac.out("join.txt"),
+):
+    fac.write_text(output, fac.read_text(left) + fac.read_text(right))

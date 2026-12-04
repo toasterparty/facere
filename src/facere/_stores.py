@@ -5,7 +5,7 @@ import threading
 import typing
 from collections.abc import Callable, Iterable, Mapping
 from collections.abc import Set as AbstractSet
-from typing import Any
+from typing import Any, NamedTuple
 
 from facere._api import FileStore, Store
 from facere._cache import HashCache, Look
@@ -95,22 +95,22 @@ def _fetch_signature_digest(source: SourceEntry) -> str:
         ) from None
 
 
-class Flushed:
+class Flushed(NamedTuple):
     """What a flush came to: the failure of each store that failed, the steps of the rules writing to a store that failed, the record of each other rule whose every store took its values, by its key, and what each store flushed now holds, by store id."""
 
-    __slots__ = ("failed", "failures", "records", "stores")
+    failures: list[StoreError]
+    failed: list[int]
+    records: list[tuple[tuple[str, ...], Record]]
+    stores: dict[str, StoreRecord]
 
-    def __init__(
-        self,
-        failures: list[StoreError],
-        failed: list[int],
-        records: list[tuple[tuple[str, ...], Record]],
-        stores: dict[str, StoreRecord],
-    ) -> None:
-        self.failures = failures
-        self.failed = failed
-        self.records = records
-        self.stores = stores
+
+class _Held(NamedTuple):
+    """A rule whose values await a flush: its virtual outputs, its record's key, the record to save once every store it writes to took its values, if any, and the stores still to flush."""
+
+    outputs: tuple[str, ...]
+    key: tuple[str, ...]
+    record: Record | None
+    pending: frozenset[str]
 
 
 class StoreBatch:
@@ -140,10 +140,7 @@ class StoreBatch:
         self._lock = threading.Lock()
         # The value and digest of each virtual output a recipe set, by engine key, until the batch ends.
         self._written: dict[str, tuple[object, str]] = {}
-        # Each rule whose values await a flush, by step: its virtual outputs, its record's key and the record it saves once every store it writes to took its values, and the stores still to flush.
-        self._held: dict[
-            int, tuple[tuple[str, ...], tuple[str, ...], Record | None, frozenset[str]]
-        ] = {}
+        self._held: dict[int, _Held] = {}
         # The stores whose flush failed, whose rules stay unrecorded.
         self._failed: set[str] = set()
 
@@ -177,7 +174,7 @@ class StoreBatch:
         outputs = tuple(outputs)
         stores = frozenset(self._virtuals[output].store for output in outputs)
         with self._lock:
-            self._held[step] = (outputs, key, record, stores)
+            self._held[step] = _Held(outputs, key, record, stores)
 
     def fetch_digests(self, keys: list[str], written: AbstractSet[str]) -> dict[str, str | None]:
         """Return the digest of each virtual output of `keys`: for one in `written`, whose rule's recipe set it in this batch, as set, else as its store holds it. Raises StoreError."""
@@ -194,6 +191,17 @@ class StoreBatch:
             digests.update(self._sessions[store].fetch_digests(store_keys))
         return digests
 
+    def check_digests(self, keys: Iterable[str]) -> dict[str, str | None]:
+        """Return the digest of each virtual output of `keys` as its store holds it now, None where it holds none, leaving what the batch learned. Takes each store's stamp once, store by store in definition order, and calls no store where `keys` is empty. Raises StoreError."""
+        by_store: dict[str, list[str]] = {}
+        for key in keys:
+            by_store.setdefault(self._virtuals[key].store, []).append(key)
+        digests: dict[str, str | None] = {}
+        for store, session in self._sessions.items():
+            if store in by_store:
+                digests.update(session.check_digests(by_store[store]))
+        return digests
+
     def read(self, key: str) -> object:
         """Return the value of the virtual output `key`: as its rule's recipe set it in this batch, else as its store holds it. Raises StoreError, and LookupError where the store holds none."""
         with self._lock:
@@ -202,17 +210,26 @@ class StoreBatch:
             return written[0]
         return self._sessions[self._virtuals[key].store].fetch_value(key)
 
+    def find_moved(self, keys: Iterable[str]) -> list[str]:
+        """Return those of `keys`, a rule's virtual inputs, that a read in this batch returned with a digest other than the engine was told, as where the store changed after its stamp vouched for the recorded digest, though it may change back before the next invocation."""
+        virtuals = self._virtuals
+        return [
+            key
+            for key in keys
+            if key in virtuals and self._sessions[virtuals[key].store].is_moved(key)
+        ]
+
     def flush(self, stores: AbstractSet[str] | None = None) -> Flushed:
         """Write the values held for `stores`, or for every store where None, store by store in definition order, rule by rule within each, and return what came of it."""
         due = []
         changes: dict[str, dict[str, tuple[object, str]]] = {}
         with self._lock:
-            for step, (outputs, _, _, pending) in sorted(self._held.items()):
-                flushing = pending if stores is None else pending & stores
+            for step, held in sorted(self._held.items()):
+                flushing = held.pending if stores is None else held.pending & stores
                 if not flushing:
                     continue
                 due.append(step)
-                for output in outputs:
+                for output in held.outputs:
                     store = self._virtuals[output].store
                     if store in flushing:
                         changes.setdefault(store, {})[output] = self._written[output]
@@ -229,19 +246,19 @@ class StoreBatch:
         records = []
         with self._lock:
             for step in due:
-                outputs, key, record, pending = self._held[step]
+                held = self._held[step]
                 is_failed = not self._failed.isdisjoint(
-                    self._virtuals[output].store for output in outputs
+                    self._virtuals[output].store for output in held.outputs
                 )
                 if is_failed:
                     failed.append(step)
-                left = pending - changes.keys()
+                left = held.pending - changes.keys()
                 if left:
-                    self._held[step] = (outputs, key, record, left)
+                    self._held[step] = held._replace(pending=left)
                     continue
                 del self._held[step]
-                if not is_failed and record is not None:
-                    records.append((key, record))
+                if not is_failed and held.record is not None:
+                    records.append((held.key, held.record))
         flushed = self._sessions.keys() if stores is None else changes.keys()
         store_records = {}
         for store in flushed:
@@ -280,9 +297,11 @@ class _StoreSession:
         self._lock = threading.Lock()
         # The engine keys the batch's rules declare, which a read asks for.
         self._needed: list[str] = []
-        # What the batch learned each virtual output holds, None where the store holds none, and the values read or flushed.
+        # What the batch learned each virtual output holds, None where the store holds none, and the values read or flushed, each with its digest.
         self._digests: dict[str, str | None] = {}
-        self._values: dict[str, object] = {}
+        self._values: dict[str, tuple[object, str]] = {}
+        # The virtual outputs a read returned with a digest other than `_digests` held, which the engine was told.
+        self._moved: set[str] = set()
         # The digest of the store's stamp once taken, None where it gave none.
         self._stamp: str | None = None
         self._is_stamped = False
@@ -292,7 +311,7 @@ class _StoreSession:
             self._needed = keys
 
     def fetch_digests(self, keys: Iterable[str]) -> dict[str, str | None]:
-        """Return the digest of each virtual output of `keys`, None where the store holds none: as recorded where the stamp matches the record under the same code, else as a read returns it. Raises StoreError."""
+        """Return the digest of each virtual output of `keys`, None where the store holds none: as recorded where the stamp matches the record, else as a read returns it. Raises StoreError."""
         with self._lock:
             unknown = [key for key in keys if key not in self._digests]
             if unknown:
@@ -300,15 +319,23 @@ class _StoreSession:
             return {key: self._digests[key] for key in keys}
 
     def fetch_value(self, key: str) -> object:
-        """Return the value of the virtual output `key`, from memory or else from a read. Raises StoreError, and LookupError where the store holds none."""
+        """Return the value of the virtual output `key`, from memory or else from a read, noting it moved where its digest differs from what the engine was told. Raises StoreError, and LookupError where the store holds none."""
         with self._lock:
             if key not in self._values:
                 self._ensure_stamp()
-                for read_key, (value, _) in self._read([*self._needed, key]).items():
-                    self._values.setdefault(read_key, value)
-            if key not in self._values:
+                for read_key, read in self._read([*self._needed, key]).items():
+                    self._values.setdefault(read_key, read)
+            found = self._values.get(key)
+            if found is None:
                 raise LookupError(f"{self._entries[key].text} holds no value")
-            return self._values[key]
+            value, digest = found
+            if digest != self._digests.get(key):
+                self._moved.add(key)
+            return value
+
+    def is_moved(self, key: str) -> bool:
+        with self._lock:
+            return key in self._moved
 
     def flush(self, changes: dict[str, tuple[object, str]]) -> None:
         """Write `changes`, the value and digest of each virtual output by engine key, in order, then take the stamp, then read back every virtual output written or needed, failing where one written reads other than written, or one the batch knew changed. Raises StoreError."""
@@ -317,7 +344,7 @@ class _StoreSession:
             self._methods.update({entries[key].key: value for key, (value, _) in changes.items()})
             self._is_stamped = False
             self._ensure_stamp()
-            read = self._read(list(dict.fromkeys([*self._needed, *changes])))
+            read = self._read([*self._needed, *changes])
             for key, (_, digest) in changes.items():
                 found = read.get(key)
                 text = entries[key].text
@@ -334,9 +361,9 @@ class _StoreSession:
                     reason = f"found {entries[key].text} changed, though no rule wrote it"
                     raise StoreError(self._store, "read", reason)
             self._digests.update({key: None for key in self._needed})
-            for key, (value, digest) in read.items():
-                self._digests[key] = digest
-                self._values[key] = value
+            for key, found in read.items():
+                self._digests[key] = found[1]
+                self._values[key] = found
 
     def build_record(self) -> StoreRecord | None:
         """Return what the state should hold of the store, or None where the batch took no stamp or learned nothing the state lacks."""
@@ -344,31 +371,46 @@ class _StoreSession:
             if not self._is_stamped:
                 return None
             digests = {key: digest or "" for key, digest in self._digests.items()}
-            record = StoreRecord(self._stamp or "", self._store.code, digests)
+            record = StoreRecord(self._stamp or "", digests)
         return None if record == self._recorded else record
+
+    def check_digests(self, keys: list[str]) -> dict[str, str | None]:
+        """Return the digest of each virtual output of `keys` as the store holds it now, None where it holds none: as the batch learned or the state recorded where the stamp vouches for it, else as a read returns it. Leaves what the batch learned. Raises StoreError."""
+        with self._lock:
+            vouched = self._find_vouched(self._methods.fetch_stamp(Look.CHECK))
+            if all(key in vouched for key in keys):
+                return {key: vouched[key] for key in keys}
+            read = self._read(keys)
+        return {key: None if key not in read else read[key][1] for key in keys}
+
+    def _find_vouched(self, stamp: str | None) -> dict[str, str | None]:
+        """Return the digest of each virtual output that `stamp`, the store's stamp, vouches for, None where the store holds none: what the state recorded where it is the stamp recorded, and over that, what the batch learned where it is the stamp the batch took. A None stamp vouches for nothing."""
+        vouched: dict[str, str | None] = {}
+        if stamp is None:
+            return vouched
+        recorded = self._recorded
+        if recorded is not None and recorded.stamp == stamp:
+            entries = self._entries
+            vouched = {
+                key: digest or None for key, digest in recorded.digests.items() if key in entries
+            }
+        if self._is_stamped and self._stamp == stamp:
+            vouched.update(self._digests)
+        return vouched
 
     def _learn(self, unknown: list[str]) -> None:
         self._ensure_stamp()
-        recorded = self._recorded
-        if (
-            recorded is not None
-            and self._stamp is not None
-            and recorded.stamp == self._stamp
-            and recorded.code == self._store.code
-        ):
-            for key, digest in recorded.digests.items():
-                if key in self._entries:
-                    self._digests.setdefault(key, digest or None)
-            unknown = [key for key in unknown if key not in self._digests]
-            if not unknown:
-                return
-        read = self._read(list(dict.fromkeys([*self._needed, *unknown])))
+        self._digests = {**self._find_vouched(self._stamp), **self._digests}
+        unknown = [key for key in unknown if key not in self._digests]
+        if not unknown:
+            return
+        read = self._read([*self._needed, *unknown])
         for key in [*self._needed, *unknown]:
             found = read.get(key)
             self._digests.setdefault(key, None if found is None else found[1])
-        for key, (value, digest) in read.items():
-            self._digests.setdefault(key, digest)
-            self._values.setdefault(key, value)
+        for key, found in read.items():
+            self._digests.setdefault(key, found[1])
+            self._values.setdefault(key, found)
 
     def _ensure_stamp(self) -> None:
         if self._is_stamped:
@@ -377,7 +419,7 @@ class _StoreSession:
         self._is_stamped = True
 
     def _read(self, keys: list[str]) -> dict[str, tuple[object, str]]:
-        """Return each virtual output the store's read returns that a rule declares, by engine key, with its value and digest. Call it with the stamp taken."""
+        """Return each virtual output that a rule declares among those the store's read returns, asked for each of `keys` once, by engine key, with its value and digest. Call it with the stamp taken."""
         store = self._store
         returned = self._methods.read([self._entries[key].key for key in dict.fromkeys(keys)])
         if not isinstance(returned, Mapping):
@@ -433,8 +475,8 @@ class _StoreMethods:
         self._store = typing.cast("Store[object, object]", store.value)
         self._call = call
 
-    def fetch_stamp(self) -> str | None:
-        """Return the digest of what the store's stamp returns, None where it returns None. Raises StoreError."""
+    def fetch_stamp(self, look: Look = Look.AGAIN) -> str | None:
+        """Return the digest of what the store's stamp returns, None where it returns None. `look` matters only to a FileStore's hash cache. Raises StoreError."""
         stamp = self._call("stamp", self._store.stamp)
         try:
             return None if stamp is None else calc_value_digest(stamp)
@@ -472,8 +514,9 @@ class _FileStoreMethods:
         self._is_absent = False
         self._has_written = False
 
-    def fetch_stamp(self) -> str:
-        hashed = self._cache.fetch(self._path, Look.AGAIN)
+    def fetch_stamp(self, look: Look = Look.AGAIN) -> str:
+        """Return the hash of the FileStore's file as the hash cache fetches it with `look`, or `_ABSENT_FILE` where it is missing, after which `read` returns nothing."""
+        hashed = self._cache.fetch(self._path, look)
         self._is_absent = hashed is None
         return _ABSENT_FILE if hashed is None else hashed.digest
 

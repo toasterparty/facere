@@ -15,10 +15,10 @@ Each term is defined using only the terms above it, so reading top to bottom nev
 | Recipe | The Python function a rule or task executes, together with the commands it runs. |
 | Command | A program a recipe runs through `fac.run` or *(0.4)* `fac.capture`, with its arguments. |
 | Collection | Loading every `fac.py` and defining its rules and tasks, before any recipe executes. |
-| Store *(planned)* | An object defined in a `fac.py` that holds values under keys, such as the rows of one file or the resources of an HTTP REST API, and reads and writes them through its own methods. The filesystem is the store Facere has built in. |
-| Virtual output *(planned)* | One key of a store together with its value, named by the store and the key, which a rule writes as it does a file. |
-| Virtual input *(planned)* | A virtual output as a rule that reads it declares it. |
-| Virtual source *(planned)* | An input that is neither a file nor a virtual output, such as an S3 object, which Facere knows only through a signature function the project gives. |
+| Store *(0.4)* | An object defined in a `fac.py` that holds values under keys, such as the rows of one file or the resources of an HTTP REST API, and reads and writes them through its own methods. The filesystem is the store Facere has built in. |
+| Virtual output *(0.4)* | One key of a store together with its value, named by the store and the key, which a rule writes as it does a file. |
+| Virtual input *(0.4)* | A virtual output as a rule that reads it declares it. |
+| Virtual source *(0.4)* | An input that is neither a file nor a virtual output, such as an S3 object, which Facere knows only through a signature function the project gives. |
 | Output | A file, directory, or virtual output a rule writes and Facere tracks, declared in its signature. |
 | Fingerprint | A hash of a rule's recipe code and what the rule declares, which decides whether the rule must execute again. |
 | Input | A file, directory, virtual output, or virtual source a rule reads and Facere tracks, declared in its signature or reported by its recipe. |
@@ -38,12 +38,12 @@ Each term is defined using only the terms above it, so reading top to bottom nev
 | Job *(0.4)* | A rule's recipe executing beside others in one batch, of which `-j` caps how many at once. |
 | Pool *(0.4)* | A cap on how many of the rules given it execute at once, below the jobs. |
 | Lock *(0.4)* | The hold an invocation keeps on its output directory, for which a second invocation on the same directory waits. |
-| Group *(planned)* | A named set of targets, such as `all`, built together. |
-| Scope *(planned)* | A namespace whose name prefixes every name defined inside it: the directory of each `fac.py`, and each value `fac.scope` returns, which a rule or task joins through a parameter annotated `fac.Scope`. |
+| Group *(0.4)* | A named set of targets, such as `all`, built together, which `fac.group` or `scope.group` declares. |
+| Scope *(0.4)* | A namespace whose name prefixes every name defined inside it: the directory of each `fac.py`, and each value `fac.scope` returns, which a rule or task joins through a parameter annotated `fac.Scope`. |
 | Name | The dotted string you type to reach a rule, task, group, or scope, such as `server.release`. |
-| Pattern *(planned)* | A name in which `*` stands for any one dotted part, such as `*.release`. |
-| Default | A rule, task, group, or scope that `fac` builds when given no targets, or that its scope's bare name builds. |
-| Configuration | One way of building the same sources, such as debug or release, given an output directory and *(planned)* a scope of its own. |
+| Pattern *(0.4)* | A name in which `*` stands for any one dotted part, such as `*.release`. |
+| Default | A rule, task, group, or scope that its scope's bare name builds, and, in the root's scope, that `fac` builds when given no targets. |
+| Configuration | One way of building the same sources, such as debug or release, given an output directory and *(0.4)* a scope of its own. |
 | Override *(planned)* | A function in a `fac.py` that adjusts rules defined elsewhere which read files under that `fac.py`'s directory. |
 | Extension *(planned)* | A Python module that packages rules many projects need, using only Facere's public interface. |
 

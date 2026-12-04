@@ -176,7 +176,7 @@ Finished in 202ms. Executed 3 rules.
 
 ## Debug and release
 
-A configuration compiles the same sources with other flags, into a directory of its own. Plain `for` loops build the list of dicts:
+A configuration compiles the same sources with other flags, into a directory of its own. Plain `for` loops build the list of dicts, and *(0.4)* each configuration is a [scope](./3-parameterization.md#configurations), which each row carries to a parameter annotated `fac.Scope`:
 
 ```python
 ZIG_VERSION = "0.16.0"
@@ -187,25 +187,28 @@ SOURCES = fac.sources("src/*.c")
 OBJECT_FILE_RULES = []
 APP_RULES = []
 for config in CONFIGS:
+    scope = fac.scope(config)
     objects = []
     for source in SOURCES:
-        obj = fac.out(f"{config}/{source}", ".o")
-        OBJECT_FILE_RULES.append({"source": source, "obj": obj, "cflags": CONFIGS[config]})
+        obj = scope.out(source, ".o")
+        OBJECT_FILE_RULES.append(
+            {"scope": scope, "source": source, "obj": obj, "cflags": CONFIGS[config]}
+        )
         objects.append(obj)
-    APP_RULES.append({"objects": objects, "program": fac.out(f"{config}/app")})
+    APP_RULES.append({"scope": scope, "objects": objects, "program": scope.out("app")})
 
 
 @fac.rule(each=OBJECT_FILE_RULES)
-def object_file(source: fac.Input, obj: fac.Output, cflags):
+def object_file(scope: fac.Scope, source: fac.Input, obj: fac.Output, cflags):
     fac.run(CC, cflags, "-c", source, "-o", obj)
 
 
 @fac.rule(each=APP_RULES)
-def app(objects: list[fac.Input], program: fac.Output):
+def app(scope: fac.Scope, objects: list[fac.Input], program: fac.Output):
     fac.run(CC, objects, "-o", program)
 ```
 
-`fac build/release/app` builds one configuration, and `fac app` builds both. Changing `-O2` executes only the release compiles. The [`c-configurations`](https://github.com/toasterparty/facere/tree/main/doc/examples/c-configurations) example runs this.
+`scope.out` places each output in the scope's directory, so `build/release/src/main.o`. `fac release.app`, or `fac build/release/app` by its path, builds one configuration, and `fac` builds both, as *(0.4)* `fac '*.app'` does. Changing `-O2` executes only the release compiles. The [`c-configurations`](https://github.com/toasterparty/facere/tree/main/doc/examples/c-configurations) example runs this.
 
 ## The finished `fac.py`
 

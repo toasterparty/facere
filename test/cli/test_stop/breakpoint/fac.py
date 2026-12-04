@@ -7,7 +7,7 @@ import facere as fac
 @fac.rule(default=True)
 def debugged(held: str = fac.out("held"), target: fac.Output = fac.out("debugged.txt")):
     print("before")
-    open(held, "w").close()
+    # The test has the debugger create `held`, so `other` prints only once the terminal is held.
     breakpoint()
     open(target, "w").close()
 

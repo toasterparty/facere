@@ -22,6 +22,23 @@ def test_two_rules_outputting_one_path_compared_without_case_fail(root: Path, fa
     assert not (root / "build" / "x.txt").exists()
 
 
+@pytest.mark.project("dir_output_conflict")
+def test_an_output_inside_another_rules_directory_output_fails_unlike_one_inside_its_own(
+    root: Path, fac: Fac
+) -> None:
+    result = fac("bundle")
+
+    assert result.status == 2
+    assert result.err.splitlines() == [
+        "fac.py:21:2: error: rule 'icon' (build/assets/img/icon.txt) outputs build/assets/img/icon.txt, which lies in build/assets, which rule 'assets' (build/assets) outputs, and a directory output owns everything in it",
+        "fac.py:16:2: note: rule 'assets' (build/assets) outputs build/assets",
+        "fac.py:11:2: error: rule 'extra' (build/gen/extra.c) outputs build/gen/extra.c, which lies in build/gen, which rule 'generate' (build/gen) outputs, and a directory output owns everything in it",
+        "fac.py:6:2: note: rule 'generate' (build/gen) outputs build/gen",
+        "Failed after <elapsed>.",
+    ]
+    assert not (root / "build").exists()
+
+
 @pytest.mark.project("args_misuse")
 def test_args_parameter_outside_one_task_or_filled_by_a_keyword_fails(fac: Fac) -> None:
     result = fac()
@@ -100,8 +117,21 @@ def test_empty_name_fails(fac: Fac) -> None:
 
     assert result.status == 2
     assert result.err.splitlines() == [
-        "fac.py:4:2: error: the name '' can't be typed as a target",
-        "fac.py:9:2: error: the name '' can't be typed as a target",
+        "fac.py:4:2: error: the name '' is empty, though a name part holds one or more letters, digits, _, or -",
+        "fac.py:9:2: error: the name '' is empty, though a name part holds one or more letters, digits, _, or -",
+        "Failed after <elapsed>.",
+    ]
+
+
+@pytest.mark.project("invalid_name")
+def test_name_holding_anything_but_letters_digits_underscores_and_dashes_fails(fac: Fac) -> None:
+    result = fac()
+
+    assert result.status == 2
+    assert result.err.splitlines() == [
+        "fac.py:4:2: error: the name 'a.b' holds '.', though a name part holds only letters, digits, _, and -",
+        "fac.py:9:2: error: the name 'x y' holds ' ', though a name part holds only letters, digits, _, and -",
+        "fac.py:14:2: error: name= takes a string, not 3",
         "Failed after <elapsed>.",
     ]
 
@@ -126,6 +156,8 @@ def test_output_holding_the_state_fails(fac: Fac) -> None:
     assert result.err.splitlines() == [
         "fac.py:4:2: error: rule 'everything' (build) outputs build, which holds Facere's state",
         "fac.py:9:2: error: rule 'inside' (build/.fac/a) outputs build/.fac/a, which holds Facere's state",
+        "fac.py:9:2: error: rule 'inside' (build/.fac/a) outputs build/.fac/a, which lies in build, which rule 'everything' (build) outputs, and a directory output owns everything in it",
+        "fac.py:4:2: note: rule 'everything' (build) outputs build",
         "Failed after <elapsed>.",
     ]
 

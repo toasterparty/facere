@@ -12,9 +12,10 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import NamedTuple
 
-from facere._api import Args, Virtual
+from facere._api import Args, Scope, Virtual
 from facere._context import FAC_PY_NAME, Context, Declaration, Kind, Location, Pool, normalize
 from facere._diagnostics import Diagnostic, Note
+from facere._names import calc_target, find_invalid_char, join_name
 from facere._version import VERSION
 from facere._virtuals import Stores, VirtualError
 
@@ -32,6 +33,7 @@ class _Slot(enum.Enum):
     VALUE = enum.auto()
     TEXT = enum.auto()
     ARGS = enum.auto()
+    SCOPE = enum.auto()
 
 
 class _PathSlot(NamedTuple):
@@ -58,7 +60,7 @@ class _Declared(typing.Protocol):
 
 
 def diagnose(subject: _Declared, message: str, notes: tuple[Note, ...] = ()) -> Diagnostic:
-    """Return an error at `subject`'s line in the root's fac.py, noting the decorator's own line when a module declared it."""
+    """Return an error at `subject`'s line in the fac.py that declared it, noting the decorator's own line when a module declared it."""
     if subject.origin != subject.location:
         notes = (Note(subject.origin, "declared here"), *notes)
     return Diagnostic(subject.location, message, notes)
@@ -68,11 +70,14 @@ def diagnose(subject: _Declared, message: str, notes: tuple[Note, ...] = ()) -> 
 class Definition:
     """A rule, or a task when `is_task`, with every parameter filled.
 
-    `args_slot` places a task's fac.Args parameter: an index into `args`, a key of `kwargs`, or None when it has none. `path_values` holds the paths of each fac.Input, fac.OrderOnly, and fac.Output parameter, and the engine key of each fac.Virtual. `virtual_inputs` and `virtual_outputs` map the engine key of each virtual output the rule reads and writes to its fac.Virtual, `virtual_sources` that of each virtual source it inputs, and `shown_outputs` holds its outputs as messages show them, the paths first.
+    `fac_py` is the defining fac.py relative to the root, `scope` the fac.Scope its parameter annotated so holds, `file_name` the name within that file, which the scope's parts prefix, and `name` the full dotted name, or None where the fac.py lies in a directory that gives no name part. `args_slot` places a task's fac.Args parameter: an index into `args`, a key of `kwargs`, or None when it has none. `path_values` holds the paths of each fac.Input, fac.OrderOnly, and fac.Output parameter, and the engine key of each fac.Virtual. `virtual_inputs` and `virtual_outputs` map the engine key of each virtual output the rule reads and writes to its fac.Virtual, `virtual_sources` that of each virtual source it inputs, and `shown_outputs` holds its outputs as messages show them, the paths first.
     """
 
     is_task: bool
-    name: str
+    fac_py: str
+    scope: Scope | None
+    file_name: str
+    name: str | None
     location: Location
     origin: Location
     is_default: bool
@@ -104,10 +109,17 @@ class Definition:
         return (*self.outputs, *self.virtual_outputs)
 
     @property
+    def target(self) -> str:
+        """Return what names this definition alone: its dotted name, else its fac.py and its name within that file, as `my.lib/fac.py::x`."""
+        return (
+            self.name if self.name is not None else calc_target(self.fac_py, None, self.file_name)
+        )
+
+    @property
     def label(self) -> str:
         if self.is_task:
-            return f"task '{self.name}'"
-        return f"rule '{self.name}' ({self.shown_outputs[0]})"
+            return f"task '{self.target}'"
+        return f"rule '{self.target}' ({self.shown_outputs[0]})"
 
     def calc_call(
         self, task_args: tuple[str, ...] | None
@@ -124,14 +136,18 @@ class Definition:
 
 def define_all(
     context: Context,
-    module_globals: dict[str, object],
+    module_globals: dict[str, dict[str, object]],
     stores: Stores,
     errors: list[Diagnostic],
+    empty_names: set[str],
 ) -> Iterable[Definition]:
-    """Yield the definitions each declaration loading the root's fac.py made, whose module holds `module_globals`, adding each fac.Virtual they name to `stores`. A declaration with problems yields none, adding them to `errors`."""
+    """Yield the definitions each declaration loading the fac.py files made, whose modules hold `module_globals` by absolute path, adding each fac.Virtual they name to `stores`. A declaration with problems yields none, adding them to `errors`. A declaration whose each= is empty yields none too, adding its dotted name, where it has one, to `empty_names`."""
+    globals_by_path = {
+        os.path.normcase(path): namespace for path, namespace in module_globals.items()
+    }
     for declaration in context.declarations:
         problems: list[str] = []
-        definitions = _define(context, declaration, module_globals, stores, problems)
+        definitions = _define(context, declaration, globals_by_path, stores, problems, empty_names)
         errors.extend(diagnose(declaration, problem) for problem in dict.fromkeys(problems))
         if not problems:
             yield from definitions
@@ -140,25 +156,31 @@ def define_all(
 def _define(
     context: Context,
     declaration: Declaration,
-    module_globals: dict[str, object],
+    globals_by_path: dict[str, dict[str, object]],
     stores: Stores,
     problems: list[str],
+    empty_names: set[str],
 ) -> list[Definition]:
     decorator = "fac.task" if declaration.is_task else "fac.rule"
     fn = declaration.fn
     if not isinstance(fn, types.FunctionType):
         problems.append(f"@{decorator} takes a function defined with def, not {type(fn).__name__}")
         return []
-    if _is_foreign_fac_py(context, fn.__code__.co_filename):
+    path = fn.__code__.co_filename
+    key = os.path.normcase(os.path.abspath(path))
+    if os.path.basename(path) == FAC_PY_NAME and key not in globals_by_path:
         problems.append(
             "this definition comes from another project's fac.py, which a module imported"
         )
         return []
-    if fn.__code__.co_filename == context.fac_py and fn.__globals__ is not module_globals:
-        problems.append("fac.py ran a second time because a module imported it")
+    if key in globals_by_path and fn.__globals__ is not globals_by_path[key]:
+        shown = normalize(path, context.root)
+        problems.append(
+            f"{shown} ran a second time because a module imported it: move what modules share into a shared module, such as tools/build.py"
+        )
         return []
     signature = inspect.signature(fn)
-    name = _calc_name(fn, declaration, problems)
+    local_name = _calc_name(fn, declaration, problems)
     slots = _classify_parameters(fn, signature, decorator, problems)
     for key in declaration.values:
         if key in _RESERVED_OPTIONS:
@@ -171,6 +193,9 @@ def _define(
         return []
     definitions = []
     rows = declaration.rows if declaration.rows is not None else ({},)
+    directory_scope = declaration.fac_py.scope
+    if not rows and directory_scope is not None:
+        empty_names.add(join_name((*directory_scope, local_name)))
     for index, row in enumerate(rows):
         if not isinstance(row, dict):
             problems.append(f"each= item {index} is a {type(row).__name__}, not a dict")
@@ -179,24 +204,37 @@ def _define(
         if bound is None:
             continue
         definition = _build_definition(
-            context, declaration, name, signature, slots, bound, stores, problems
+            context,
+            declaration,
+            local_name,
+            signature,
+            slots,
+            bound,
+            stores,
+            problems,
         )
         if definition is not None:
             definitions.append(definition)
     return definitions
 
 
-def _is_foreign_fac_py(context: Context, path: str) -> bool:
-    if os.path.basename(path) != FAC_PY_NAME:
-        return False
-    return os.path.normcase(os.path.abspath(path)) != os.path.normcase(context.fac_py)
-
-
 def _calc_name(fn: types.FunctionType, declaration: Declaration, problems: list[str]) -> str:
+    """Return the name of a declaration within its fac.py, one name part, adding a problem where it is none."""
     name = fn.__name__.removesuffix("_") if declaration.name is None else declaration.name
-    if not isinstance(name, str) or not name or "/" in name or "\\" in name or name.startswith("-"):
-        problems.append(f"the name {name!r} can't be typed as a target")
-    return str(name)
+    if not isinstance(name, str):
+        problems.append(f"name= takes a string, not {name!r}")
+        return repr(name)
+    if not name:
+        problems.append(
+            "the name '' is empty, though a name part holds one or more letters, digits, _, or -"
+        )
+        return name
+    invalid = find_invalid_char(name)
+    if invalid is not None:
+        problems.append(
+            f"the name {name!r} holds {invalid!r}, though a name part holds only letters, digits, _, and -"
+        )
+    return name
 
 
 def _classify_parameters(
@@ -229,6 +267,11 @@ def _classify_parameters(
             )
             continue
         slots[parameter.name] = slot
+    scope_count = sum(slot is _Slot.SCOPE for slot in slots.values())
+    if scope_count > 1:
+        problems.append(
+            f"{fn.__name__} takes {scope_count} parameters annotated fac.Scope, though a rule or task has one scope"
+        )
     return slots
 
 
@@ -237,6 +280,8 @@ def _classify(hint: object) -> _Slot | _PathSlot | None:
         return _Slot.ARGS
     if hint is str:
         return _Slot.TEXT
+    if hint is Scope or _is_optional_scope(hint):
+        return _Slot.SCOPE
     slot = _find_path_slot(hint, is_list=False)
     if slot is not None:
         return slot
@@ -264,6 +309,12 @@ def _find_path_slot(hint: object, *, is_list: bool) -> _PathSlot | None:
     if base is Virtual and kind is not Kind.ORDER_ONLY:
         return _PathSlot(kind, is_list, is_virtual=True)
     return None
+
+
+def _is_optional_scope(hint: object) -> bool:
+    """Say whether `hint` is `fac.Scope | None`, spelled with `|` or with typing.Optional."""
+    is_union = typing.get_origin(hint) in (typing.Union, types.UnionType)
+    return is_union and set(typing.get_args(hint)) == {Scope, type(None)}
 
 
 def _mentions_kind(hint: object) -> bool:
@@ -313,13 +364,18 @@ def _bind(
 def _build_definition(
     context: Context,
     declaration: Declaration,
-    name: str,
+    local_name: str,
     signature: inspect.Signature,
     slots: dict[str, _Slot | _PathSlot],
     bound: dict[str, object],
     stores: Stores,
     problems: list[str],
 ) -> Definition | None:
+    scope = _find_scope(slots, bound, problems)
+    file_name = join_name((*(scope.parts if scope else ()), local_name))
+    directory_scope = declaration.fac_py.scope
+    target = calc_target(declaration.fac_py.relative, directory_scope, file_name)
+    name = None if directory_scope is None else target
     paths_by_kind: dict[Kind, list[str]] = {kind: [] for kind in _PATH_ANNOTATIONS}
     virtuals_by_kind: dict[Kind, dict[str, Virtual]] = {Kind.INPUT: {}, Kind.OUTPUT: {}}
     virtual_sources: dict[str, Virtual] = {}
@@ -353,7 +409,7 @@ def _build_definition(
             value = path_values[parameter] = paths if slot.is_list else paths[0]
         elif slot is _Slot.TEXT:
             text_values[parameter] = value
-        else:
+        elif slot is _Slot.VALUE:
             values[parameter] = value
         filled[parameter] = value
     outputs = paths_by_kind[Kind.OUTPUT]
@@ -361,23 +417,23 @@ def _build_definition(
     virtual_outputs = virtuals_by_kind[Kind.OUTPUT]
     if declaration.is_task and paths_by_kind[Kind.ORDER_ONLY]:
         problems.append(
-            f"task {name} declares a fac.OrderOnly input, which only a rule's record can use, since a task records nothing"
+            f"task {target} declares a fac.OrderOnly input, which only a rule's record can use, since a task records nothing"
         )
     if declaration.is_task and (virtual_inputs or virtual_sources):
         problems.append(
-            f"task {name} declares a fac.Input[fac.Virtual], which only a rule's record can track, since a task records nothing"
+            f"task {target} declares a fac.Input[fac.Virtual], which only a rule's record can track, since a task records nothing"
         )
     if declaration.is_task and (outputs or virtual_outputs):
-        problems.append(f"task {name} declares an output, but a task writes no tracked output")
+        problems.append(f"task {target} declares an output, but a task writes no tracked output")
     if not declaration.is_task and not (outputs or virtual_outputs) and are_paths_valid:
-        problems.append(f"rule {name} declares no output")
+        problems.append(f"rule {target} declares no output")
     if args_parameters and not declaration.is_task:
         problems.append(
-            f"rule {name} takes {args_parameters[0]}, annotated fac.Args, but only a task receives the command line's arguments"
+            f"rule {target} takes {args_parameters[0]}, annotated fac.Args, but only a task receives the command line's arguments"
         )
     if len(args_parameters) > 1:
         problems.append(
-            f"task {name} takes {len(args_parameters)} parameters annotated fac.Args, though only one receives the arguments after --"
+            f"task {target} takes {len(args_parameters)} parameters annotated fac.Args, though only one receives the arguments after --"
         )
     if problems:
         return None
@@ -392,6 +448,9 @@ def _build_definition(
         args_slot = positional.index(parameter) if parameter in positional else parameter
     return Definition(
         is_task=declaration.is_task,
+        fac_py=declaration.fac_py.relative,
+        scope=scope,
+        file_name=file_name,
         name=name,
         location=declaration.location,
         origin=declaration.origin,
@@ -413,9 +472,25 @@ def _build_definition(
         virtual_sources=virtual_sources,
         shown_outputs=(
             *outputs,
-            *(stores.show(key, name) for key in virtual_outputs),
+            *(stores.show(key, target) for key in virtual_outputs),
         ),
     )
+
+
+def _find_scope(
+    slots: dict[str, _Slot | _PathSlot], bound: dict[str, object], problems: list[str]
+) -> Scope | None:
+    """Return the fac.Scope a row gives the parameter annotated so, or None where it gives None or there is none, adding a problem where it gives anything else."""
+    parameter = next((name for name, slot in slots.items() if slot is _Slot.SCOPE), None)
+    if parameter is None:
+        return None
+    value = bound[parameter]
+    if value is None or isinstance(value, Scope):
+        return value
+    problems.append(
+        f"parameter {parameter} is annotated fac.Scope but holds {value!r}, not a fac.Scope or None"
+    )
+    return None
 
 
 def _normalize_paths(

@@ -11,7 +11,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from collections.abc import Set as AbstractSet
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from facere import _state
 from facere._audit import ensure_audit_hook
@@ -19,6 +19,7 @@ from facere._cache import HashCache, Hashed, Look, Snapshot, iter_listed_files
 from facere._collect import Project
 from facere._command import format_command_failure
 from facere._context import (
+    Console,
     Context,
     Recipe,
     calc_path_key,
@@ -44,21 +45,24 @@ from facere._engine import (
     Run,
     Status,
     Trace,
+    Verdict,
 )
 from facere._hash import iter_strings
 from facere._lock import OutputLock
 from facere._observed import Observed
 from facere._output import Chunk, Output
+from facere._reasons import Explanation, explain, format_explanation
 from facere._schedule import Crew
 from facere._signals import Signals
 from facere._stores import Signatures, StoreBatch, StoreError
 from facere._summary import Summary
-from facere._targets import Target, plan, resolve, take_batch, validate_task_args
+from facere._targets import Target, plan, resolve, resolve_all, take_batch, validate_task_args
 
 # How long an interrupt waits for the recipes whose commands it killed, before the invocation ends without them.
 _INTERRUPT_GRACE_S = 1.0
 # How long a stopped task's commands get to end by themselves before they are killed.
 _STOP_GRACE_S = 10.0
+_NOTHING_UNRECORDED = _state.Unrecorded((), None)
 
 
 class _Damage(enum.StrEnum):
@@ -97,7 +101,7 @@ class _EndedError(Exception):
 class Invocation:
     """What the command line gives a build, and what the build's batches share.
 
-    `collect_cb` loads the project again, `take_lock_cb` takes the output directory's lock unless it is held, and `calc_jobs` returns how many recipes may execute at once. `reached` counts the rules and tasks reached so far, and `built` holds each output this invocation built, with its rule and the hash it left.
+    `collect_cb` loads the project again, `take_lock_cb` takes the output directory's lock unless it is held, and `calc_jobs` returns how many recipes may execute at once. `reached` counts the rules and tasks reached so far, and `built` holds each output and virtual output this invocation built, by engine key, with its rule and the digest it left.
     """
 
     __slots__ = (
@@ -173,6 +177,22 @@ def build(invocation: Invocation, project: Project, targets: list[str]) -> None:
         builder.validate_built_intact()
 
 
+class Checked(NamedTuple):
+    """What a check found, each rule in definition order: `reached`, every rule the targets reach; `stale`, why each stale rule would execute; and `after`, for each rule left unchecked, the rules upstream whose check left it so, which a build executes, or fails for a missing input, first."""
+
+    reached: list[Definition]
+    stale: dict[Definition, Explanation]
+    after: dict[Definition, list[Definition]]
+
+
+def check(invocation: Invocation, project: Project, targets: list[str]) -> Checked:
+    """Decide which rules a build of `targets` would execute and why, executing no recipe, and saving nothing of the state but the hash cache. A task among them reaches the rules it inputs. A rule whose input is missing is printed and counted as failed, as a build does. Raises FacereError where a target is in error."""
+    definitions = resolve_all(project, invocation.context.root, targets)
+    checked = _Builder(invocation, project, is_dry=True).check(definitions)
+    invocation.summary.stale = len(checked.stale)
+    return checked
+
+
 def _format_failure(failure: _RecipeFailure, start_dir: str) -> list[Chunk]:
     """Return what a failure prints: what its recipe wrote, the failing command or exception, then the line naming the rule or task."""
     chunks: list[Chunk] = list(failure.output)
@@ -203,45 +223,62 @@ def _format_store_failure(failure: StoreError, start_dir: str) -> list[Chunk]:
     return chunks
 
 
-def _remove_shadowed(
+def _calc_damage(current: str | None, digest: str) -> _Damage | None:
+    """Return how an output whose digest is now `current`, None where it is gone, differs from the content with digest `digest` that its rule left, or None where it doesn't."""
+    if current is None:
+        return _Damage.VANISHED
+    return _Damage.CHANGED if current != digest else None
+
+
+def _find_new_shadowed(
     context: Context,
-    state_path: str,
     records: dict[tuple[str, ...], _state.Record],
     saved_listing: frozenset[str],
     new_outputs: frozenset[str],
-) -> dict[tuple[str, ...], _state.Record]:
-    """Forget each record that names a file name a file new since the last invocation has, or an output no rule declared then, whether or not this invocation's targets reach its rule, and return the records left."""
+) -> tuple[dict[tuple[str, ...], str], frozenset[str] | None]:
+    """Return, by the key of each of `records` that names a file name a file new since the last invocation has, or an output no rule declared then, that new path, whether or not this invocation's targets reach its rule, with the tree's listing where it differs from `saved_listing`, else None."""
     if not _state.has_added_names(records):
-        return records
+        return {}, None
     listing = frozenset(iter_listed_files(context.out_dir))
     if listing == saved_listing and not new_outputs:
-        return records
+        return {}, None
     shadowed = _find_shadowed(records, (listing - saved_listing) | new_outputs)
-    _state.remove(state_path, shadowed)
-    if listing != saved_listing:
-        _state.save_listing(state_path, listing)
-    return {key: record for key, record in records.items() if key not in shadowed}
+    return shadowed, None if listing == saved_listing else listing
 
 
-def _calc_names(paths: Iterable[str]) -> frozenset[str]:
-    return frozenset(calc_path_key(posixpath.basename(path)) for path in paths)
+def _map_names(paths: Iterable[str]) -> dict[str, str]:
+    """Return, by the path key of each file name among `paths`, the first path in sorted order with that name."""
+    by_name: dict[str, str] = {}
+    for path in sorted(paths, reverse=True):
+        by_name[calc_path_key(posixpath.basename(path))] = path
+    return by_name
+
+
+def _find_named(walks: Iterable[dict[str, str]], names: AbstractSet[str]) -> str | None:
+    """Return the first path in sorted order among `walks`, each as _map_names gives it, whose file name is among `names`, or None."""
+    return min((walk[name] for walk in walks for name in walk.keys() & names), default=None)
 
 
 def _find_shadowed(
     records: dict[tuple[str, ...], _state.Record], new_paths: Iterable[str]
-) -> list[tuple[str, ...]]:
-    """Return the key of each record naming the file name of one of `new_paths`."""
-    new_names = _calc_names(new_paths)
-    return [key for key, record in records.items() if not new_names.isdisjoint(record.added_names)]
+) -> dict[tuple[str, ...], str]:
+    """Return, by the key of each record naming the file name of one of `new_paths`, the first such path in sorted order."""
+    by_name = _map_names(new_paths)
+    shadowed = {}
+    for key, record in records.items():
+        names = by_name.keys() & record.added_names
+        if names:
+            shadowed[key] = min(by_name[name] for name in names)
+    return shadowed
 
 
 class _Start:
     """What a worker takes with it, as it is handed a stale rule, from the tables only the mutex guards.
 
-    `position` places the rule among those reached. `record` is the rule's last success, if any. `inputs_built` holds each output this batch built that the rule inputs or is ordered after, with its rule and the hash it left. `shadow_mark` counts the new files' names seen before the rule started.
+    `position` places the rule among those reached. `record` is the rule's last success, if any. `inputs_built` holds each output this batch built that the rule inputs or is ordered after, with its rule and the hash it left. `shadow_mark` counts the new files' names seen before the rule started. `reason_line` names why the rule executes, under -v, and is None otherwise.
     """
 
-    __slots__ = ("inputs_built", "position", "record", "rule", "shadow_mark")
+    __slots__ = ("inputs_built", "position", "reason_line", "record", "rule", "shadow_mark")
 
     def __init__(
         self,
@@ -250,12 +287,14 @@ class _Start:
         record: _state.Record | None,
         inputs_built: tuple[tuple[str, Definition, str], ...],
         shadow_mark: int,
+        reason_line: str | None,
     ) -> None:
         self.rule = rule
         self.position = position
         self.record = record
         self.inputs_built = inputs_built
         self.shadow_mark = shadow_mark
+        self.reason_line = reason_line
 
 
 class _Finished:
@@ -288,10 +327,12 @@ class _Builder:
     Every worker runs one loop: take the mutex, poll the engine, give the mutex back while hashing or executing, and take it again to answer. The mutex guards the engine and every table below it but the store batch's, and is never held across a read, a write, or a recipe. State writes and flushes each take turns under a lock of their own.
     """
 
-    def __init__(self, invocation: Invocation, project: Project) -> None:
+    def __init__(self, invocation: Invocation, project: Project, *, is_dry: bool = False) -> None:
+        """Start a batch, or where `is_dry`, a check: a session that answers each Run as failed without executing its recipe, so only the rules a build would check first are decided, and that saves nothing of the state but the hash cache."""
         self.invocation = invocation
         self.context = context = invocation.context
         self.project = project
+        self.is_dry = is_dry
         self.state_path = context.state_path
         self.steps = {definition: step for step, definition in enumerate(project.definitions)}
         self.steps_by_key = {
@@ -309,19 +350,27 @@ class _Builder:
             self.output_keys - state.declared if state.declared is not None else frozenset()
         )
         declared = self.steps_by_key.keys()
+        records = {key: record for key, record in state.records.items() if key in declared}
         try:
-            stale_keys = [key for key in {*state.records, *state.moved} if key not in declared]
-            _state.remove(self.state_path, stale_keys)
-            _state.remove_stores(
-                self.state_path, [store for store in state.stores if store not in project.stores]
-            )
-            records = {key: record for key, record in state.records.items() if key in declared}
-            self.records = _remove_shadowed(
-                context, self.state_path, records, state.listing, new_outputs
-            )
+            shadowed, listing = _find_new_shadowed(context, records, state.listing, new_outputs)
+            if not is_dry:
+                undeclared = [key for key in {*state.records, *state.moved} if key not in declared]
+                _state.remove(self.state_path, undeclared)
+                _state.remove_shadowed(self.state_path, shadowed)
+                _state.remove_stores(
+                    self.state_path,
+                    [store for store in state.stores if store not in project.stores],
+                )
+                if listing is not None:
+                    _state.save_listing(self.state_path, listing)
         except OSError as error:
             raise FacereError(Diagnostic(None, f"{error}")) from error
+        self.records = records
+        # Why each rule with no record has none, for -v to name.
         self.moved = state.moved
+        for key, new_path in shadowed.items():
+            del records[key]
+            self.moved[key] = _state.Unrecorded((), new_path)
         self.cache = HashCache(state.hashes)
         self.stores = StoreBatch(
             project.stores, project.virtuals, state.stores, self.cache, self._note_calling
@@ -344,11 +393,16 @@ class _Builder:
         # How many of the session's verdicts `invocation.reached` counts.
         self.counted = 0
         self.failed = 0
+        # Whether a rule executed, which a task never sets, since a file a task adds must count as new.
         self.has_executed = False
+        # The tree's listing as the batch's rules left it, taken once they are done, for commit to save.
+        self.listing: frozenset[str] | None = None
         # The outputs this batch built, each a key of `invocation.built`.
         self.built: set[str] = set()
-        # The names of the files found new in a directory output, a set per walk that found some.
-        self.shadows: list[frozenset[str]] = []
+        # The files found new in a directory output, as _map_names gives them, one map per walk that found some.
+        self.shadows: list[dict[str, str]] = []
+        # Their paths, whose entries a check leaves unsaved, since an entry makes a file no longer new to the next session.
+        self.found_new: set[str] = set()
         # The paths the session asked the hash of and found nothing at, for a watch.
         self.absent: set[str] = set()
         self.unsettled: list[tuple[int, Diagnostic]] = []
@@ -361,8 +415,11 @@ class _Builder:
         invocation.built = {
             path: built for path, built in invocation.built.items() if path in self.producers
         }
+        # A check fails each stale rule, so it must keep going to check the rules beside it.
         self.engine = Engine(
-            project.graph, keep_going=invocation.keep_going, pool_sizes=project.pool_sizes
+            project.graph,
+            keep_going=invocation.keep_going or is_dry,
+            pool_sizes=project.pool_sizes,
         )
         self._load_traces()
 
@@ -381,6 +438,7 @@ class _Builder:
             for failure in self._flush():
                 self._report(failure)
             if task is not None and self._can_execute(upstream):
+                self._take_listing()
                 self._run_task(task)
         except KeyboardInterrupt:
             self._interrupt()
@@ -394,23 +452,79 @@ class _Builder:
             self.commit()
         return self._can_go_on()
 
+    def check(self, definitions: list[Definition]) -> Checked:
+        """Decide, in a check, which rules `definitions` reach are stale and why, a task reaching the rules it inputs, and return what was found."""
+        graph = self.project.graph
+        steps: list[int] = []
+        for definition in definitions:
+            step = self.steps[definition]
+            steps.extend(graph.upstream[step] if definition.is_task else [step])
+        try:
+            self._build_steps(steps)
+        except KeyboardInterrupt:
+            self._interrupt()
+            raise
+        finally:
+            self.commit()
+        return self._find_checked(steps)
+
+    def _find_checked(self, steps: list[int]) -> Checked:
+        """Return what the check of `steps` found, each rule in definition order: why each stale rule executes, and for each rule a stale rule left unchecked, the rules upstream whose check failed it, each stale or missing an input. A stale rule never has another upstream, since its check waits on theirs."""
+        engine = self.engine
+        verdicts = engine.verdicts
+        rules = self.project.definitions
+        reached = sorted(engine.find_closure(steps))
+        stale: dict[Definition, Explanation] = {}
+        after: dict[Definition, list[Definition]] = {}
+        for step in reached:
+            verdict = verdicts.get(step)
+            if verdict is None:
+                upstream = engine.find_closure([step])
+                failing = [
+                    other
+                    for other in sorted(upstream)
+                    if other in verdicts and verdicts[other].reason is not Reason.CURRENT
+                ]
+                after[rules[step]] = [rules[other] for other in failing]
+                continue
+            explanation = self._explain(step, verdict)
+            if explanation is not None:
+                stale[rules[step]] = explanation
+        return Checked([rules[step] for step in reached], stale, after)
+
     def commit(self) -> None:
-        """Save what the batch learned beyond its records, while the invocation holds the lock: the tree as it leaves it, so a file its recipes wrote never counts as new, the hash cache, and the outputs declared. Losing any of them costs only rebuilds and reads."""
+        """Save what the batch learned beyond its records, while the invocation holds the lock: the tree as its rules left it, so a file their recipes wrote never counts as new while one its task wrote does, the hash cache, less the entries no rule reached where the batch reached every rule, and the outputs declared. Losing any of them costs only rebuilds and reads. A check saves the hash cache alone, keeping every entry, since it saw only what deciding read, and saving none of a file it found new, which only the build that drops the records it shadows may."""
         if not self.invocation.lock.is_held:
             return
         observed = self.context.observed
         with self._state_lock, contextlib.suppress(OSError):
+            if self.is_dry:
+                changes = self.cache.take_changes(is_final=True)
+                saved = {
+                    path: entry
+                    for path, entry in changes.saved.items()
+                    if path not in self.found_new
+                }
+                _state.save_hashes(self.state_path, changes._replace(saved=saved))
+                return
             if observed is not None:
                 self._add_observed(observed)
-            if self.has_executed and _state.has_added_names(self.records):
-                listing = frozenset(iter_listed_files(self.context.out_dir))
-                _state.save_listing(self.state_path, listing)
+            self._take_listing()
+            if self.listing is not None:
+                _state.save_listing(self.state_path, self.listing)
+            if self._has_reached_every_rule():
+                self.cache.drop_unseen()
             _state.save_hashes(self.state_path, self.cache.take_changes(is_final=True))
             if self.output_keys != self.saved_declared:
                 _state.save_declared(self.state_path, self.output_keys)
                 self.saved_declared = self.output_keys
             if observed is not None:
                 observed.save(self.state_path)
+
+    def _take_listing(self) -> None:
+        """List the tree once, the first time after the batch's rules are done, where a rule executed and a record names a file a new one could shadow. The batch's task runs after it, so a file the task adds counts as new to the batch after it and to later invocations."""
+        if self.listing is None and self.has_executed and _state.has_added_names(self.records):
+            self.listing = frozenset(iter_listed_files(self.context.out_dir))
 
     def _note_calling(self, is_calling: bool) -> None:
         """Exempt the calling thread's recipe, if any, from the undeclared-path check while it calls a store's method."""
@@ -419,7 +533,7 @@ class _Builder:
             recipe.is_calling_store = is_calling
 
     def _flush(self, stores: AbstractSet[str] | None = None) -> list[StoreError]:
-        """Write the values the finished rules set to `stores`, or to every store where None, store by store in definition order, then save the record of each rule once every store it writes to took its values, unless a new file shadowed it meanwhile, and what each store flushed holds. Return the failure of each store that failed, which leaves every rule writing to it unrecorded and out of the rules that succeeded."""
+        """Write the values the finished rules set to `stores`, or to every store where None, store by store in definition order, then save the record of each rule once every store it writes to took its values, unless a new file shadowed it meanwhile, and what each store flushed holds. Return the failure of each store that failed, which leaves every rule writing to it unrecorded, out of the rules that succeeded, and its virtual outputs out of those this invocation built."""
         definitions = self.project.definitions
         with self._flush_lock:
             flushed = self.stores.flush(stores)
@@ -427,6 +541,8 @@ class _Builder:
                 for step in flushed.failed:
                     self.records.pop(_state.calc_key(definitions[step].keys), None)
                     self.succeeded.discard(step)
+                    for key in definitions[step].virtual_outputs:
+                        self.invocation.built.pop(key, None)
                 saved = [
                     (key, record)
                     for key, record in flushed.records
@@ -481,8 +597,12 @@ class _Builder:
         observed.add_session(self.cache, absent, self.producers, failed_outputs)
 
     def validate_built_intact(self) -> None:
-        """Fail the first output this invocation built whose content changed after its rule finished, which only an undeclared write explains. One that vanished passes, since the next invocation rebuilds it."""
-        failure = self._find_damaged()
+        """Fail the first output or virtual output this invocation built whose content changed after its rule finished, which only an undeclared write explains, or the store whose method failed while checking one. One that vanished passes, since the next invocation rebuilds it."""
+        try:
+            failure = self._find_damaged()
+        except StoreError as error:
+            self._report(error)
+            return
         if failure is not None:
             self._report(failure)
 
@@ -527,6 +647,18 @@ class _Builder:
             if task is not None:
                 later.extend(self.project.graph.upstream[self.steps[task]])
             self.total += len(self.engine.find_closure(later))
+
+    def _has_reached_every_rule(self) -> bool:
+        """Say whether the session checked every rule the project defines and nothing failed or ended early, so it saw every file a no-op reads."""
+        if self._is_interrupted or self._is_aborted or self._crash is not None:
+            return False
+        if self.invocation.signals.is_stop_requested:
+            return False
+        with self._mutex:
+            if self.failed:
+                return False
+            verdicts = self.engine.verdicts
+            return all(step in verdicts for step in self.steps_by_key.values())
 
     def _can_go_on(self) -> bool:
         if self.invocation.signals.is_stop_requested or self._is_aborted:
@@ -603,10 +735,15 @@ class _Builder:
                     self._notify()
                     return None
                 start = None
+                if type(event) is Run and self.is_dry:
+                    # The engine keeps the verdict, and skips every rule downstream.
+                    engine.finish(event.step, Status.FAILED)
+                    self._notify()
+                    continue
                 if type(event) is Run:
                     if is_main:
                         return event
-                    start = self._start(event.step)
+                    start = self._start(event)
                 elif type(event) is NeedDigests and not self.project.sources.keys().isdisjoint(
                     event.keys
                 ):
@@ -660,8 +797,9 @@ class _Builder:
             self._wake.wait()
             self._idle -= 1
 
-    def _start(self, step: int) -> _Start:
-        """Count the stale rule at `step` as executing, and start another worker unless one is waiting for work."""
+    def _start(self, run: Run) -> _Start:
+        """Count the stale rule `run` names as executing, and start another worker unless one is waiting for work."""
+        step = run.step
         rule = self.project.definitions[step]
         graph = self.project.graph
         built = self.invocation.built
@@ -675,8 +813,27 @@ class _Builder:
         self.has_executed = True
         if not self._idle:
             self._add_worker()
-        record = self.records.get(_state.calc_key(rule.keys))
-        return _Start(rule, position, record, inputs_built, len(self.shadows))
+        key = _state.calc_key(rule.keys)
+        reason_line = None
+        if self.context.is_verbose:
+            explanation = self._explain(step, run.verdict)
+            if explanation is not None:
+                reason_line = format_explanation(rule.label, explanation)
+        return _Start(
+            rule, position, self.records.get(key), inputs_built, len(self.shadows), reason_line
+        )
+
+    def _explain(self, step: int, verdict: Verdict) -> Explanation | None:
+        """Return why the rule at `step`, whose check gave `verdict`, executes. Call it with the mutex held, before the rule's Built can change what it reads."""
+        key = _state.calc_key(self.project.definitions[step].keys)
+        unrecorded = self.moved.get(key, _NOTHING_UNRECORDED)
+        return explain(
+            verdict,
+            self.project.graph.steps[step].inputs,
+            unrecorded.moved,
+            unrecorded.shadowed_by,
+            self.project.show,
+        )
 
     def _count_checked(self) -> None:
         """Count the rules checked since the last count, which holds even when a failure or an interrupt ends the build."""
@@ -698,7 +855,7 @@ class _Builder:
         self._fail(failure)
 
     def _observe(self, keys: Iterable[str]) -> None:
-        """Tell the engine the hash of what is at each path of `keys`: of an output read afresh, of a FileStore's file once the values written to it are flushed, and of any other path as the session first saw it, and the digest of each virtual output and virtual source among them. Raises StoreError."""
+        """Tell the engine the hash of what is at each path of `keys`: of an output read afresh, of a FileStore's file once the values written to it are flushed, and of any other path as the session first saw it, and the digest of each virtual output and virtual source among them. Each output and virtual output among them whose rule awaits its Built counts as built by this invocation. Raises StoreError."""
         new_files: list[str] = []
         producers = self.producers
         fetch = self.cache.fetch
@@ -718,12 +875,13 @@ class _Builder:
                     built.append((path, hashed))
             digests[path] = None if hashed is None else hashed.digest
         absent = [path for path, digest in digests.items() if digest is None]
-        digests.update(self._observe_virtual([key for key in keys if key in virtuals]))
+        virtual_digests, finishing = self._observe_virtual([key for key in keys if key in virtuals])
+        digests.update(virtual_digests)
         signatures = self.invocation.signatures
         digests.update(
             (key, signatures.fetch_digest(key, sources[key])) for key in keys if key in sources
         )
-        shadowed: list[tuple[str, ...]] = []
+        shadowed: dict[tuple[str, ...], str] = {}
         with self._mutex:
             if self.context.observed is not None:
                 self.absent.update(absent)
@@ -734,40 +892,53 @@ class _Builder:
                 if step in self.finishing:
                     self.built.add(path)
                     self.invocation.built[path] = (self.project.definitions[step], hashed.digest)
+            # Kept out of `self.built`, which the check before a recipe starts reads: fac.read returns the value the writer set, whatever its store holds now.
+            for key in finishing:
+                digest = virtual_digests[key]
+                if digest is not None:
+                    self.invocation.built[key] = (self.project.definitions[producers[key]], digest)
             self.engine.give_digests(digests)
             self._notify()
-        self._remove_saved(shadowed)
+        if shadowed and not self.is_dry:
+            with self._state_lock:
+                _state.remove_shadowed(self.state_path, shadowed)
 
     def _flush_file_stores(self, paths: Iterable[str]) -> None:
-        """Flush each FileStore whose file is among `paths`, which a rule reading the whole file inputs, so its hash holds every value written to it. Raises StoreError."""
+        """Flush each FileStore whose file is among `paths`, which a rule reading the whole file inputs, so its hash holds every value written to it. Print the failure of each store that failed but the last, and raise that one as StoreError."""
         file_stores = self.project.file_stores
         if not file_stores:
             return
         keys = {calc_path_key(path) for path in paths}
-        for store in sorted(file_stores[key] for key in keys if key in file_stores):
-            failures = self._flush({store})
-            if failures:
-                raise failures[0]
+        stores = {file_stores[key] for key in keys if key in file_stores}
+        if not stores:
+            return
+        failures = self._flush(stores)
+        if not failures:
+            return
+        for failure in failures[:-1]:
+            self._report(failure)
+        raise failures[-1]
 
-    def _observe_virtual(self, keys: list[str]) -> dict[str, str | None]:
-        """Return the digest of each virtual output of `keys`: as its rule's recipe set it where that rule awaits its Built, else as its store holds it. Raises StoreError."""
+    def _observe_virtual(self, keys: list[str]) -> tuple[dict[str, str | None], set[str]]:
+        """Return the digest of each virtual output of `keys`: as its rule's recipe set it where that rule awaits its Built, else as its store holds it, and those of `keys` whose rule awaits its Built. Raises StoreError."""
         with self._mutex:
             finishing = {key for key in keys if self.producers[key] in self.finishing}
-        return self.stores.fetch_digests(keys, finishing)
+        return self.stores.fetch_digests(keys, finishing), finishing
 
-    def _forget_shadowed(self, new_files: list[str]) -> list[tuple[str, ...]]:
-        """Forget at once each record a file new in a directory output shadows, and return their keys, to forget in the saved state too. A rule executing now is judged against the names as it is recorded."""
-        self.shadows.append(_calc_names(new_files))
+    def _forget_shadowed(self, new_files: list[str]) -> dict[tuple[str, ...], str]:
+        """Forget at once each record a file new in a directory output shadows, and return that file by the key of each, to forget in the saved state too. A rule executing now is judged against the names as it is recorded."""
+        self.shadows.append(_map_names(new_files))
+        self.found_new.update(new_files)
         shadowed = _find_shadowed(self.records, new_files)
-        for key in shadowed:
+        for key, new_path in shadowed.items():
             del self.records[key]
             self.engine.forget_trace(self.steps_by_key[key])
+            self.moved[key] = _state.Unrecorded((), new_path)
         return shadowed
 
     def _remove_saved(self, keys: list[tuple[str, ...]]) -> None:
-        if keys:
-            with self._state_lock:
-                _state.remove(self.state_path, keys)
+        with self._state_lock:
+            _state.remove(self.state_path, keys)
 
     def _run(self, step: int, start: _Start) -> None:
         """Execute the recipe of the stale rule at `step`, and tell the engine how it ended and what it reported."""
@@ -810,7 +981,7 @@ class _Builder:
             os.makedirs(os.path.dirname(output) or ".", exist_ok=True)
         self._announce(rule, start.position)
         snapshot = self._ensure_snapshot()
-        recipe = self._execute(rule)
+        recipe = self._execute(rule, reason_line=start.reason_line)
         with self._mutex:
             producers = {path: self._find_producer(path) for path in recipe.reported}
         for path in sorted(recipe.reported):
@@ -825,7 +996,7 @@ class _Builder:
             return self._snapshot
 
     def _record(self, step: int, trace: Trace | None) -> None:
-        """Save the `trace` of the rule at `step`, which executed and wrote every output, or where it must stay stale, the inputs that moved."""
+        """Save the `trace` of the rule at `step`, which executed and wrote every output, or where it must stay stale, why: the inputs that moved, and the new file that may shadow one it read."""
         rule = self.project.definitions[step]
         key = _state.calc_key(rule.keys)
         with self._mutex:
@@ -834,17 +1005,16 @@ class _Builder:
             self.succeeded.add(step)
             self.invocation.summary.rules_run += 1
             # A file found new while the recipe executed may shadow one it read, and its tool may have searched before or after.
-            is_shadowed = any(
-                not names.isdisjoint(recipe.reported_names) for names in self.shadows[shadow_mark:]
-            )
+            shadowed_by = _find_named(self.shadows[shadow_mark:], recipe.reported_names)
             record = None
-            if trace is not None and not is_shadowed:
+            unrecorded = _state.Unrecorded(moved, shadowed_by)
+            if trace is not None and shadowed_by is None:
                 record = self.records[key] = _state.Record(
                     trace, tuple(sorted(recipe.reported_names))
                 )
                 self.moved.pop(key, None)
             else:
-                self._leave_unrecorded(step, rule, key, moved)
+                self._leave_unrecorded(step, rule, key, unrecorded)
             if rule.virtual_outputs:
                 # Its record waits for its values to reach their stores.
                 self.stores.hold(step, rule.virtual_outputs, key, record)
@@ -856,18 +1026,19 @@ class _Builder:
             if record is not None:
                 _state.save(self.state_path, key, record, changes)
             else:
-                _state.save_moved(self.state_path, key, moved, changes)
+                _state.save_moved(self.state_path, key, unrecorded, changes)
 
     def _leave_unrecorded(
-        self, step: int, rule: Definition, key: tuple[str, ...], moved: tuple[str, ...]
+        self, step: int, rule: Definition, key: tuple[str, ...], unrecorded: _state.Unrecorded
     ) -> None:
-        """Leave `rule` stale, keeping the inputs that `moved`, and warn where one of them also changed during the rule's last execution, since a rule whose own tool changes its input never settles."""
+        """Leave `rule` stale, keeping why, and warn where an input that moved also changed during the rule's last execution, since a rule whose own tool changes its input never settles."""
         self.records.pop(key, None)
-        repeated = [path for path in moved if path in self.moved.get(key, ())]
+        last = self.moved.get(key, _NOTHING_UNRECORDED).moved
+        repeated = [path for path in unrecorded.moved if path in last]
         if repeated:
-            message = f"{rule.label} stays stale: {repeated[0]} changed while its recipe executed, in this execution and its last"
+            message = f"{rule.label} stays stale: {self.project.show(repeated[0])} changed while its recipe executed, in this execution and its last"
             self.unsettled.append((step, Diagnostic(rule.location, message)))
-        self.moved[key] = moved
+        self.moved[key] = unrecorded
 
     def _build_missing_failure(self, event: Failed) -> _RecipeFailure:
         rule = self.project.definitions[event.step]
@@ -942,17 +1113,21 @@ class _Builder:
     def _find_damage(self, output: str, digest: str) -> _Damage | None:
         """Return how `output` differs from the content with hash `digest` that its rule left, or None where it doesn't."""
         current = self.cache.fetch(output, Look.CHECK)
-        if current is None:
-            return _Damage.VANISHED
-        return _Damage.CHANGED if current.digest != digest else None
+        return _calc_damage(None if current is None else current.digest, digest)
 
     def _find_damaged(self) -> _RecipeFailure | None:
-        """Return the failure of the first output this invocation built whose content changed after its rule finished, noting the others."""
-        damaged = [
-            (output, rule)
-            for output, (rule, digest) in self.invocation.built.items()
-            if self._find_damage(output, digest) is _Damage.CHANGED
-        ]
+        """Return the failure of the first output or virtual output this invocation built whose content changed after its rule finished, noting the others. Raises StoreError."""
+        built = self.invocation.built
+        virtuals = self.project.virtuals
+        held = self.stores.check_digests([key for key in built if key in virtuals])
+        damaged: list[tuple[str, Definition]] = []
+        for key, (rule, digest) in built.items():
+            if key in held:
+                damage = _calc_damage(held[key], digest)
+            else:
+                damage = self._find_damage(key, digest)
+            if damage is _Damage.CHANGED:
+                damaged.append((self.project.show(key), rule))
         if not damaged:
             return None
         (output, rule), *others = damaged
@@ -972,11 +1147,12 @@ class _Builder:
     ) -> tuple[str, ...]:
         """Return the inputs that changed while the recipe executed, even where the content changed back, so recording the rule would claim it current for files its tool never read.
 
-        `before` holds what the engine was told of each declared input and each found input in the rule's record. A file first reported has none, since its tool read it before the recipe could report it, so it compares with the snapshot, or where a rule outputs it, with what the engine was told of it, unless the recipe wrote it in Python itself. Each comparison leaves what the session saw as it is, since other recipes compare against it at the same time.
+        `before` holds what the engine was told of each declared input and each found input in the rule's record. A file first reported has none, since its tool read it before the recipe could report it, so it compares with the snapshot, or where a rule outputs it, with what the engine was told of it, unless the recipe wrote it in Python itself. Each comparison leaves what the session saw as it is, since other recipes compare against it at the same time. A virtual input counts as moved where a read in this batch returned it with a digest other than the engine was told.
         """
         moved = {
             path for path, hashed in before.items() if self.cache.fetch(path, Look.CHECK) != hashed
         }
+        moved.update(self.stores.find_moved(recipe.virtual_inputs.values()))
         for path in recipe.reported - before.keys():
             if calc_path_key(path) in recipe.written:
                 continue
@@ -1047,15 +1223,23 @@ class _Builder:
             exempt=frozenset(data_paths),
             shared_modules=self.project.shared_modules,
             output_keys=self.recipe_output_keys,
+            console=self.context.settings.consoles.get(definition.fac_py, Console.AFTER),
             virtual_inputs={virtual: key for key, virtual in definition.virtual_inputs.items()},
             virtual_outputs={virtual: key for key, virtual in definition.virtual_outputs.items()},
             read_virtual_cb=self.stores.read,
         )
 
-    def _execute(self, definition: Definition, task_args: tuple[str, ...] | None = None) -> Recipe:
-        """Call the recipe of `definition` on this thread, raising _RecipeFailure where it fails, and _EndedError where an interrupt or a stop ended it."""
+    def _execute(
+        self,
+        definition: Definition,
+        task_args: tuple[str, ...] | None = None,
+        reason_line: str | None = None,
+    ) -> Recipe:
+        """Call the recipe of `definition` on this thread, raising _RecipeFailure where it fails, and _EndedError where an interrupt or a stop ended it. Its output starts with `reason_line` on stderr, where given."""
         args, kwargs = definition.calc_call(task_args)
         recipe = self._build_recipe(definition)
+        if reason_line is not None:
+            recipe.output.append((True, f"{reason_line}\n"))
         try:
             with self.context.executing(recipe):
                 definition.fn(*args, **kwargs)
@@ -1084,7 +1268,6 @@ class _Builder:
         step = self.steps[task]
         invocation.reached += 1
         self._announce(task, invocation.reached)
-        self.has_executed = True
         give = _GiveRequest()
         failures: list[_RecipeFailure | _EndedError] = []
         kill_at_s: float | None = None
@@ -1150,14 +1333,19 @@ class _Builder:
             invocation.summary.tasks_run += 1
 
     def _give_lock(self, give: _GiveRequest) -> None:
-        """Answer a task's request for the lock to be given: save the state, then give the lock unless an output this invocation built changed since its rule finished, which no later check could tell from another invocation's rebuild."""
+        """Answer a task's request for the lock to be given: save the state, then give the lock unless an output or virtual output this invocation built changed since its rule finished, which no later check could tell from another invocation's rebuild, or a store's method failed while checking one."""
         self.commit()
-        damaged = self._find_damaged()
-        if damaged is None:
+        give.refusal = self._find_give_refusal()
+        if give.refusal is None:
             self.invocation.lock.give()
-        else:
-            rule = damaged.definition
-            give.refusal = (
-                f"fac.give_lock keeps the lock, since {rule.label} failed: {damaged.reason}"
-            )
         give.answered.set()
+
+    def _find_give_refusal(self) -> str | None:
+        """Return why the lock must stay held, naming the output this invocation built that changed since its rule finished, or the store whose method failed while checking one, or None where it may be given."""
+        try:
+            damaged = self._find_damaged()
+        except StoreError as error:
+            return f"fac.give_lock keeps the lock, since store {error.store.name} failed: its {error.method} {error.reason}"
+        if damaged is None:
+            return None
+        return f"fac.give_lock keeps the lock, since {damaged.definition.label} failed: {damaged.reason}"

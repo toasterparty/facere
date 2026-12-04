@@ -45,3 +45,15 @@ def misread(compiler: fac.Input[fac.Virtual] = CC, output: fac.Output = fac.out(
 @fac.task
 def announce():
     print("announced")
+
+
+def lock(tool):
+    return threading.Lock()
+
+
+@fac.rule
+def locked(
+    compiler: fac.Input[fac.Virtual] = fac.Virtual("cc", fingerprint=lock),
+    output: fac.Output = fac.out("locked.o"),
+):
+    fac.write_text(output, f"locked by {compiler.key}")

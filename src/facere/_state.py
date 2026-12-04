@@ -7,13 +7,13 @@ import contextlib
 import os
 import sqlite3
 import time
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Generator, Iterable, Mapping
 from typing import Any, NamedTuple, TypeVar
 
 from facere._cache import Entry, HashChanges
 from facere._engine import Trace
 
-_SCHEMA_VERSION = 11
+_SCHEMA_VERSION = 12
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS records (outputs TEXT PRIMARY KEY, digest TEXT NOT NULL, inputs TEXT NOT NULL, output_hashes TEXT NOT NULL, added_inputs TEXT NOT NULL, added_names TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS listing (id INTEGER PRIMARY KEY CHECK (id = 0), paths TEXT NOT NULL);
@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS declared (id INTEGER PRIMARY KEY CHECK (id = 0), outp
 CREATE TABLE IF NOT EXISTS moved (outputs TEXT PRIMARY KEY, paths TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS hashes (path TEXT PRIMARY KEY, stamp TEXT NOT NULL, digest TEXT NOT NULL, is_racy INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS observed (targets TEXT PRIMARY KEY, digest TEXT NOT NULL, files TEXT NOT NULL, dirs TEXT NOT NULL, outputs TEXT NOT NULL, saved_ns INTEGER NOT NULL) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS stores (store TEXT PRIMARY KEY, stamp TEXT NOT NULL, code TEXT NOT NULL, digests TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS stores (store TEXT PRIMARY KEY, stamp TEXT NOT NULL, digests TEXT NOT NULL) WITHOUT ROWID;
 """
 _SEPARATOR = "\0"
 # How long a watch's observation outlives its last save, so the records of target lists no longer watched don't pile up. A watch still running after that long without a cycle keeps what it loaded, and its next cycle saves it again.
@@ -39,11 +39,17 @@ class Record(NamedTuple):
     added_names: tuple[str, ...]
 
 
+class Unrecorded(NamedTuple):
+    """Why a rule has no record though it executed, or had one: `moved`, the inputs that changed while it last executed, and `shadowed_by`, the new file whose name is that of an input its recipe found, where one dropped its record or left it unrecorded."""
+
+    moved: tuple[str, ...]
+    shadowed_by: str | None
+
+
 class StoreRecord(NamedTuple):
-    """What a store held when last stamped: the digest of its stamp, `""` where it gave none, the digest of its code it was stamped under, and the digest of each virtual output by engine key, `""` where it held none."""
+    """What a store held when last stamped: the digest of its stamp, `""` where it gave none, and the digest of each virtual output by engine key, `""` where it held none."""
 
     stamp: str
-    code: str
     digests: dict[str, str]
 
 
@@ -60,10 +66,10 @@ class Observation(NamedTuple):
 
 
 class State(NamedTuple):
-    """Everything load reads. `moved` holds, for each rule left unrecorded by its last execution, the inputs that changed during it. `declared` holds the output keys save_declared last saved, or None where it saved none, and `listing` the files save_listing last saved, read only where a record holds a file name a new file could shadow. `stores` holds each store's record by store id."""
+    """Everything load reads. `moved` holds why each rule left unrecorded by its last execution, or whose record a new file dropped, has no record. `declared` holds the output keys save_declared last saved, or None where it saved none, and `listing` the files save_listing last saved, read only where a record holds a file name a new file could shadow. `stores` holds each store's record by store id."""
 
     records: dict[tuple[str, ...], Record]
-    moved: dict[tuple[str, ...], tuple[str, ...]]
+    moved: dict[tuple[str, ...], Unrecorded]
     declared: frozenset[str] | None
     listing: frozenset[str]
     hashes: dict[str, Entry]
@@ -127,9 +133,9 @@ def save_stores(path: str, records: dict[str, StoreRecord]) -> None:
         return
     with _open(path) as connection:
         connection.executemany(
-            "INSERT OR REPLACE INTO stores VALUES (?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO stores VALUES (?, ?, ?)",
             [
-                (store, record.stamp, record.code, _join_pairs(record.digests.items()))
+                (store, record.stamp, _join_pairs(record.digests.items()))
                 for store, record in records.items()
             ],
         )
@@ -145,15 +151,33 @@ def remove_stores(path: str, stores: Iterable[str]) -> None:
 
 
 def save_moved(
-    path: str, key: tuple[str, ...], paths: tuple[str, ...], changes: HashChanges
+    path: str, key: tuple[str, ...], unrecorded: Unrecorded, changes: HashChanges
 ) -> None:
-    """Keep the inputs `paths` that changed while the rule outputting `key` executed, which left it unrecorded, and save the hash cache's `changes`."""
+    """Keep why the rule outputting `key`, whose last execution left it unrecorded, has no record, and save the hash cache's `changes`."""
     with _open(path) as connection:
         connection.execute(
             "INSERT OR REPLACE INTO moved VALUES (?, ?)",
-            (_SEPARATOR.join(key), _SEPARATOR.join(paths)),
+            (_SEPARATOR.join(key), _join_unrecorded(unrecorded)),
         )
         _write_hashes(connection, changes)
+
+
+def remove_shadowed(path: str, shadowed: Mapping[tuple[str, ...], str]) -> None:
+    """Forget the record of the rule outputting each key of `shadowed`, keeping the new file that dropped it, whose name is that of an input its recipe found."""
+    if not shadowed or not os.path.exists(path):
+        return
+    with _open(path) as connection:
+        connection.executemany(
+            "DELETE FROM records WHERE outputs = ?",
+            [(_SEPARATOR.join(key),) for key in shadowed],
+        )
+        connection.executemany(
+            "INSERT OR REPLACE INTO moved VALUES (?, ?)",
+            [
+                (_SEPARATOR.join(key), _join_unrecorded(Unrecorded((), new_path)))
+                for key, new_path in shadowed.items()
+            ],
+        )
 
 
 def save_hashes(path: str, changes: HashChanges) -> None:
@@ -232,7 +256,7 @@ def _read(connection: sqlite3.Connection) -> State:
         )
         records[key] = Record(trace, _split(names))
     moved = {
-        _split(outputs): _split(paths)
+        _split(outputs): _split_unrecorded(paths)
         for outputs, paths in _fetch(connection, "SELECT outputs, paths FROM moved")
     }
     declared = _read_paths(connection, "SELECT outputs FROM declared")
@@ -240,10 +264,8 @@ def _read(connection: sqlite3.Connection) -> State:
     listing = _read_paths(connection, "SELECT paths FROM listing") if is_listed else None
     hashes = _read_hashes(connection)
     stores = {
-        store: StoreRecord(stamp, code, dict(_pair(_split(digests))))
-        for store, stamp, code, digests in _fetch(
-            connection, "SELECT store, stamp, code, digests FROM stores"
-        )
+        store: StoreRecord(stamp, dict(_pair(_split(digests))))
+        for store, stamp, digests in _fetch(connection, "SELECT store, stamp, digests FROM stores")
     }
     return State(records, moved, declared, listing or frozenset(), hashes, stores)
 
@@ -314,6 +336,22 @@ def _save_paths(path: str, statement: str, paths: frozenset[str]) -> None:
 
 def _split(text: str) -> tuple[str, ...]:
     return tuple(text.split(_SEPARATOR)) if text else ()
+
+
+def _join_unrecorded(unrecorded: Unrecorded) -> str:
+    """Return `unrecorded` as the moved table's `paths` column holds it: the inputs that moved, then, where a new file shadowed one, an empty part and that file, since no path is empty."""
+    parts = unrecorded.moved
+    if unrecorded.shadowed_by is not None:
+        parts = (*parts, "", unrecorded.shadowed_by)
+    return _SEPARATOR.join(parts)
+
+
+def _split_unrecorded(text: str) -> Unrecorded:
+    parts = _split(text)
+    if "" not in parts:
+        return Unrecorded(parts, None)
+    mark = parts.index("")
+    return Unrecorded(parts[:mark], parts[mark + 1])
 
 
 def _pair(items: tuple[str, ...]) -> tuple[tuple[str, str], ...]:

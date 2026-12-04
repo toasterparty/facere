@@ -1,4 +1,4 @@
-import os
+import signal
 import sys
 import time
 
@@ -7,17 +7,19 @@ import facere as fac
 SLEEP = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(60)"
 
 
-def wait_for(path):
+def wait_for_stop():
+    # Facere's handler runs only once its main thread wakes, while this worker would start `after` at once.
+    handler = signal.getsignal(signal.SIGTERM)
     deadline = time.monotonic() + 30
-    while not os.path.exists(path):
-        assert time.monotonic() < deadline, f"{path} never appeared"
+    while not getattr(getattr(handler, "__self__", None), "is_stop_requested", False):
+        assert time.monotonic() < deadline, "the stop never reached Facere"
         time.sleep(0.005)
 
 
 @fac.rule
 def slow(target: fac.Output = fac.out("slow.txt")):
     fac.write_text(fac.out("started"), "yes")
-    wait_for("go")
+    wait_for_stop()
     fac.write_text(target, "slow")
 
 

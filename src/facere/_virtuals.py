@@ -23,14 +23,13 @@ class VirtualError(Exception):
 class DeclaredStore:
     """A store holding a virtual output some rule declares.
 
-    `id` digests its identity: a FileStore's `path`, as normalize returns it, else its class and attributes. `name` is how messages show it, `code` digests the syntax trees of its class's methods, `attributes` digests what its attributes held as collection ended, and `location` is the first rule declaring one of its virtual outputs.
+    `id` digests its identity: a FileStore's `path`, as normalize returns it, else its class and attributes. `name` is how messages show it, `attributes` digests what its attributes held as collection ended, and `location` is the first rule declaring one of its virtual outputs.
     """
 
     id: str
     value: object
     path: str | None
     name: str
-    code: str
     attributes: str
     location: Location
 
@@ -58,7 +57,7 @@ class Stores:
     """
 
     def __init__(self, root: str) -> None:
-        self.root = root
+        self._root = root
         self._ids: dict[int, str] = {}
         self.objects: dict[str, list[object]] = {}
         self.paths: dict[str, str] = {}
@@ -87,7 +86,7 @@ class Stores:
             function_digest = calc_value_digest(virtual.fingerprint)
         except UnhashableValueError as error:
             raise VirtualError(
-                f"a fac.Virtual whose fingerprint, of type {error.type_name}, Facere can't hash, since {error.reason}"
+                f"a fac.Virtual whose fingerprint, of type {calc_type_name(virtual.fingerprint)}, Facere can't hash, since {error.reason}"
             ) from None
         engine_key = f"source:{_calc_identity(function_digest, virtual.key)}/"
         self.sources.setdefault(engine_key, virtual)
@@ -116,7 +115,7 @@ class Stores:
                 raise VirtualError(
                     f"a fac.Virtual whose store, a FileStore, has the path {path!r}, not a path relative to the root"
                 )
-            normalized = normalize(path, self.root)
+            normalized = normalize(path, self._root)
             feed(digest, b"file", normalized.encode())
             return digest.hexdigest(), normalized
         missing = [name for name in _STORE_METHODS if not callable(getattr(store, name, None))]

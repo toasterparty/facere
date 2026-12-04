@@ -83,6 +83,17 @@ def test_a_missing_input_that_fails_collection_is_recorded_as_absent(root: Path,
     assert _load(root, "serve").files["notes.txt"] == ABSENT
 
 
+@pytest.mark.project("two_files")
+def test_a_cycle_records_each_directory_the_walk_for_fac_py_files_listed_and_each_it_loaded(
+    root: Path, fac: Fac
+) -> None:
+    assert fac("--watched", "lib.test").status == 0
+
+    observation = _load(root, "lib.test")
+    assert observation.dirs["lib"] == ("a.c", "fac.py")
+    assert {"fac.py", "lib/fac.py"} <= observation.files.keys()
+
+
 @pytest.mark.project("failing")
 def test_the_outputs_of_a_failed_rule_are_left_out(root: Path, fac: Fac) -> None:
     assert fac("--watched", "-k", "half", "whole").status == 1

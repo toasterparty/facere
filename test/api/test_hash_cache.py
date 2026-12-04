@@ -1,4 +1,4 @@
-"""The hash cache trusts a file's stat to vouch for its content, except where the file changed too recently for the stat to show a later change, or lies on a file system whose timestamps prove nothing."""
+"""The hash cache trusts a file's stat to vouch for its content, except where the file changed too recently for the stat to show a later change, or lies on a file system whose timestamps prove nothing. An invocation that reaches every rule forgets the files it no longer reaches."""
 
 import os
 import subprocess
@@ -9,7 +9,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from ..helpers import Fac, wait_for_later_change_time
+from facere import _cache, _state
+
+from ..helpers import Fac, state_dir, wait_for_later_change_time
 
 EXECUTED_ONE = "Finished in <elapsed>. Executed 1 rule.\n"
 UP_TO_DATE_ONE = "Finished in <elapsed>. No work to do. 1 output up to date.\n"
@@ -24,6 +26,20 @@ def later_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     """Start every invocation 10 s after now, so every file the test wrote has settled."""
     clock = SimpleNamespace(time_ns=lambda: time.time_ns() + SETTLE_NS)
     monkeypatch.setattr("facere._cache.time", clock)
+
+
+@pytest.fixture
+def hashed(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Return the path of each file read for its hash, in the order read."""
+    paths: list[str] = []
+    hash_file = _cache._hash_file
+
+    def record_hash_file(path: str, mode: int) -> str:
+        paths.append(path)
+        return hash_file(path, mode)
+
+    monkeypatch.setattr("facere._cache._hash_file", record_hash_file)
+    return paths
 
 
 @pytest.fixture
@@ -169,3 +185,56 @@ def test_file_back_in_a_directory_output_after_a_regeneration_dropped_it_makes_t
 
     assert fac().err == "Finished in <elapsed>. Executed 2 rules.\n"
     assert (root / "build" / "main.o").read_text() == "generated"
+
+
+def _load_cached_paths(root: Path) -> list[str]:
+    return sorted(_state.load_hashes(str(state_dir(root / "build") / "state.db")))
+
+
+@pytest.mark.usefixtures("later_clock")
+@pytest.mark.project("pruned")
+def test_an_invocation_reaching_every_rule_forgets_the_hash_of_a_deleted_source(
+    root: Path, fac: Fac
+) -> None:
+    fac()
+    (root / "src" / "b.txt").unlink()
+
+    fac()
+
+    assert _load_cached_paths(root) == [
+        "build/joined.txt",
+        "build/other.txt",
+        "other.txt",
+        "src/a.txt",
+    ]
+
+
+@pytest.mark.usefixtures("later_clock")
+@pytest.mark.project("pruned")
+def test_an_invocation_reaching_some_rules_forgets_no_hash(root: Path, fac: Fac) -> None:
+    fac()
+    (root / "src" / "b.txt").unlink()
+
+    fac("join")
+
+    assert _load_cached_paths(root) == [
+        "build/joined.txt",
+        "build/other.txt",
+        "other.txt",
+        "src/a.txt",
+        "src/b.txt",
+    ]
+
+
+@pytest.mark.usefixtures("later_clock")
+@pytest.mark.project("pruned")
+def test_a_no_op_after_an_invocation_that_forgot_hashes_reads_no_file(
+    root: Path, fac: Fac, hashed: list[str]
+) -> None:
+    fac()
+    (root / "src" / "b.txt").unlink()
+    fac()
+    hashed.clear()
+
+    assert fac().err == "Finished in <elapsed>. No work to do. 2 outputs up to date.\n"
+    assert hashed == []

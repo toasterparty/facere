@@ -51,8 +51,6 @@ cache-dir = "build/.ruff_cache"
 # Planned examples use features no release supports yet. Remove each once `doc/examples/README.md` drops its planned status.
 extend-exclude = [
     "doc/examples/c-server-client",
-    "doc/examples/http-api/fac.py",
-    "doc/examples/many-rows",
     "doc/examples/python-app",
     "doc/examples/sum",
 ]
@@ -83,8 +81,6 @@ ignore = ["E501"]
 include = ["fac.py", "release.py", "src", "test", "doc/examples", "tools/noop-benchmark.py"]
 exclude = [
     "doc/examples/c-server-client",
-    "doc/examples/http-api/fac.py",
-    "doc/examples/many-rows",
     "doc/examples/python-app",
     "doc/examples/sum",
 ]

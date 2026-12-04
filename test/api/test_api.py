@@ -19,6 +19,7 @@ def test_all_exports_exactly_the_fac_py_interface() -> None:
         "Input",
         "OrderOnly",
         "Output",
+        "Scope",
         "Store",
         "Virtual",
         "add_inputs",
@@ -26,7 +27,10 @@ def test_all_exports_exactly_the_fac_py_interface() -> None:
         "console",
         "env",
         "epoch",
+        "exclude",
         "give_lock",
+        "group",
+        "here",
         "main",
         "minimum_version",
         "out",
@@ -35,6 +39,7 @@ def test_all_exports_exactly_the_fac_py_interface() -> None:
         "read_text",
         "rule",
         "run",
+        "scope",
         "sources",
         "task",
         "write",
@@ -275,24 +280,40 @@ def test_repeated_calls_share_no_package_without_init(root: Path, fac: Fac) -> N
 
 
 @pytest.mark.project("imports_fac_py")
-def test_importing_fac_py_fails_saying_it_ran_twice(fac: Fac) -> None:
+def test_importing_fac_py_fails_at_the_import_and_saying_it_ran_twice(fac: Fac) -> None:
     result = fac()
 
     assert result.status == 2
     assert result.err.splitlines() == [
-        "fac.py:6:2: error: fac.py ran a second time because a module imported it",
+        "tools/shared.py:1:1: error: import fac runs fac.py, which Facere loads as a fac.py of its own: move what modules share into a shared module, such as tools/build.py",
+        "fac.py:6:2: error: fac.py ran a second time because a module imported it: move what modules share into a shared module, such as tools/build.py",
+        "Failed after <elapsed>.",
+    ]
+
+
+@pytest.mark.project("imports_loaded_fac_py")
+def test_importing_a_fac_py_below_the_root_fails_at_the_import_and_saying_it_ran_twice(
+    fac: Fac,
+) -> None:
+    result = fac()
+
+    assert result.status == 2
+    assert result.err.splitlines() == [
+        "fac.py:1:1: error: import lib.fac runs lib/fac.py, which Facere loads as a fac.py of its own: move what modules share into a shared module, such as tools/build.py",
+        "fac.py:1:1: error: lib/fac.py ran a second time because a module imported it: move what modules share into a shared module, such as tools/build.py",
+        "lib/fac.py:4:2: note: declared here",
         "Failed after <elapsed>.",
     ]
 
 
 @pytest.mark.project("imports_other_fac_py")
-def test_importing_another_projects_fac_py_fails_naming_its_definitions(fac: Fac) -> None:
+def test_importing_an_excluded_projects_fac_py_fails_naming_its_definitions(fac: Fac) -> None:
     result = fac()
 
     assert result.status == 2
     assert result.err.splitlines() == [
         "fac.py:1:1: error: this definition comes from another project's fac.py, which a module imported",
-        "other/fac.py:4:2: note: declared here",
+        "vendor/fac.py:4:2: note: declared here",
         "Failed after <elapsed>.",
     ]
 

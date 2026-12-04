@@ -33,4 +33,4 @@ Until the CI benchmarks exist, `fac bench` times the C project's no-op on this t
 
 - **Module-level code**, such as a probe of a tool's `--version`, counts against the budget, where a rule recording it would not.
 - **Large directory outputs** cost one stat per file on every invocation. A `FileStore` costs one stat for any number of virtual outputs.
-- **Remote stores** cost one `stamp` request per no-op, or a full `read` for a store with no stamp, which counts against the project's budget, not Facere's.
+- **Remote stores** cost one `stamp` request per no-op, or a full `read` for a store with no stamp, which counts against the project's budget, not Facere's, and an invocation that writes to one costs one more `stamp` request at its end, or a `read` where the stamp moved or the store has none.

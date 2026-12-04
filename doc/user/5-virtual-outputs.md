@@ -1,8 +1,8 @@
 # Virtual outputs
 
-*(planned)* An output need not be a file of its own. Where many small results belong together, such as the rows of one table or the pages of a CMS, Facere will track each one separately however they are stored, so a change to one executes only its own rules. A project with one file per output needs none of this.
+*(0.4)* An output need not be a file of its own. Where many small results belong together, such as the rows of one table or the pages of a CMS, Facere tracks each one separately however they are stored, so a change to one executes only its own rules. A project with one file per output needs none of this.
 
-A store keeps many outputs in one place of your choosing, such as one file or an HTTP REST API, while Facere still tracks each one separately. Each output it holds is a virtual output, named `fac.Virtual(key, store=store)` and reaching its key as `.key`, which a rule declares with `fac.Output[fac.Virtual]` to write it or `fac.Input[fac.Virtual]` to read it. In the recipe, `fac.write(virtual_output, value)` sets a virtual output, and a recipe must set every virtual output it declares, while `fac.read(virtual_input)` returns a virtual output the rule inputs. Facere writes to the store once recipes succeed, in one `update` per batch however many virtual outputs changed, and re-executes only the rules whose virtual outputs changed. Two rules cannot output one virtual output. Keys and values are values Facere can hash, such as strings, numbers, and tuples.
+A store keeps many outputs in one place of your choosing, such as one file or an HTTP REST API, while Facere still tracks each one separately. Each output it holds is a virtual output, named `fac.Virtual(key, store=store)` and reaching its key as `.key`, which a rule declares with `fac.Output[fac.Virtual]` to write it or `fac.Input[fac.Virtual]` to read it. In the recipe, `fac.write(virtual_output, value)` sets a virtual output, and a recipe must set every virtual output it declares, while `fac.read(virtual_input)` returns a virtual output the rule inputs. Both copy the value, so a recipe may change a value it wrote or read without changing what reaches the store. Facere writes to the store once recipes succeed, in one `update` per batch however many virtual outputs changed, and re-executes only the rules whose virtual outputs changed. Two rules cannot output one virtual output. Keys and values are values Facere can hash, such as strings, numbers, and tuples.
 
 For a store kept in one file, subclass `fac.FileStore`, constructed with the file's path, and give the file's format as two methods:
 
@@ -30,7 +30,7 @@ def greeting(output: fac.Output[fac.Virtual], name: str):
     fac.write(output, f"hello, {name}")
 ```
 
-`read()` returns every virtual output the file holds as a dict from key to value, and `write(outputs)` replaces the file with exactly the virtual outputs given. A missing file, or one whose `read` raises, holds no virtual outputs, so `read` need not handle either. A store with nothing stale costs one stat of its file, however many virtual outputs it holds, and `fac build/rows.txt` builds every rule writing to it.
+`read()` returns every virtual output the file holds as a dict from key to value, and `write(outputs)` replaces the file with exactly the virtual outputs given. A missing file, or one whose `read` raises before Facere writes to it, holds no virtual outputs, so `read` need not handle either. A store with nothing stale costs one stat of its file, however many virtual outputs it holds, and `fac build/rows.txt` builds every rule writing to it.
 
 Any other store is a class with three methods, whose attributes, such as a URL, say where it lies:
 
@@ -59,7 +59,7 @@ class Pages:
             urllib.request.urlopen(request).close()
 ```
 
-Facere calls a store's methods one at a time, with the root as the working directory, and only for targets that need its virtual outputs, so building only local files never reaches the network. It takes the stamp once per build before writing and reads only when the stamp changed, then reads back what it wrote to check that each virtual output arrived as written. Any other store that raises fails the build. A change to a store's code re-executes every rule writing to it, and a store with other attributes, such as another URL, is another store, so every rule writing to it re-executes. A method that changes an attribute fails the invocation. A `FileStore` is identified by its path alone.
+Facere calls a store's methods one at a time, with the root as the working directory, and only for targets that need its virtual outputs, so building only local files never reaches the network. It takes the stamp once per build before writing, and again after each task the build executes, since a task may change the store, and reads only when the stamp changed, then reads back what it wrote to check that each virtual output arrived as written. At the end of a build that wrote to it, it takes the stamp again, reading only if the stamp changed, and fails the build if a virtual output it wrote changed since, as it does for an output file. Any other store that raises fails the build. A change to a store's code re-executes every rule writing to it, and a store with other attributes, such as another URL, is another store, so every rule writing to it re-executes. A method that changes an attribute fails the invocation. A `FileStore` is identified by its path alone.
 
 ## Virtual sources
 

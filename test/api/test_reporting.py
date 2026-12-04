@@ -118,7 +118,7 @@ def test_error_on_a_rule_path_fails_the_rule_naming_it(fac: Fac) -> None:
     line, closing = result.err.splitlines()
     assert line.startswith("fac.py:9:2: error: rule 'nested' (build/x/y) failed: ")
     assert line.endswith(" 'build/x'")
-    assert closing == "Failed after <elapsed>. Executed 1 rule."
+    assert closing == "Failed after <elapsed>. Executed 1 task."
 
 
 @pytest.mark.project("fail_then_touch")

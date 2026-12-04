@@ -10,7 +10,7 @@ import pytest
 
 import facere
 
-from .helpers import REPO, is_target_definition, load_module
+from .helpers import EXAMPLES, REPO, is_target_definition, load_module
 
 pytestmark = pytest.mark.skipif(
     not (REPO / ".github").is_dir(), reason="an sdist holds no repository config"
@@ -105,8 +105,8 @@ def test_only_planned_examples_keep_a_readme() -> None:
 def test_every_public_name_but_main_appears_in_a_running_example() -> None:
     planned = _find_planned_examples()
     used: set[str] = set()
-    for path in sorted((REPO / "doc" / "examples").glob("*/fac.py")):
-        if path.parent.name not in planned:
+    for path in sorted(EXAMPLES.glob("**/fac.py")):
+        if path.relative_to(EXAMPLES).parts[0] not in planned:
             used.update(
                 node.attr
                 for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
@@ -115,9 +115,7 @@ def test_every_public_name_but_main_appears_in_a_running_example() -> None:
                 and node.value.id == "fac"
             )
 
-    # The examples using stores, many-rows and http-api, are still planned, and fac.Store exists only for type checking.
-    unused_stores = {"FileStore", "Store", "Virtual", "read", "write"}
-    assert set(facere.__all__) - used == {"main", *unused_stores}
+    assert set(facere.__all__) - used == {"main"}
 
 
 def test_hatch_reads_the_version_from_the_file_a_release_rewrites() -> None:

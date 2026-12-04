@@ -6,7 +6,7 @@ import os
 import sys
 import time
 
-from facere import _build, _collect
+from facere import _build, _collect, _query
 from facere._command import Commands
 from facere._context import (
     FAC_PY_NAME,
@@ -61,8 +61,8 @@ def main(args: list[str]) -> int:
     """Run the fac command line in-process with `args`, the arguments after the program name, and return its exit status."""
     parser = argparse.ArgumentParser(
         prog="fac",
-        usage="%(prog)s [-h] [-C DIR] [--out DIR] [-j N] [-k] [--lock-timeout SECONDS] [-q] [-v] [--watch] [--version] [TARGET ...] [-- ARG ...]",
-        description="Build each TARGET of the project the fac.py in the root defines, in the order given.",
+        usage="%(prog)s [-h] [-C DIR] [--out DIR] [-j N] [-k] [--lock-timeout SECONDS] [-q] [-v] [--watch] [--list | --check | --inputs | --outputs] [--json] [--version] [TARGET ...] [-- ARG ...]",
+        description="Build each TARGET of the project that the fac.py files under the root define, in the order given.",
         epilog=_HELP_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
@@ -71,7 +71,7 @@ def main(args: list[str]) -> int:
         "targets",
         nargs="*",
         metavar="TARGET",
-        help="a rule or task name, which covers every rule its function defines, or, when it contains a path separator, one path a rule outputs, relative to the root, or a FileStore's path, which covers every rule writing to it. A TARGET ending in ] names one virtual output as messages show it, as in 'build/rows.txt[7]' or 'page[about]'. Without a TARGET, every rule and task declared with default=True, or else every rule and no task. Consecutive targets that name no task are built together, and a task executes alone, once the targets before it are built",
+        help="a dotted rule or task name, as lib.test for test in lib/fac.py, which covers every rule of that name; a scope's name, which covers its rules, tasks, and scopes declared with default=True, or else every rule in it; a name in which * stands for any one part, as '*.release', quoted for the shell, which covers every name it matches; a fac.py's path, ::, and a name within that file, as 'my.lib/fac.py::x'; or, when it contains a path separator, one path a rule outputs, relative to the root, or a FileStore's path, which covers every rule writing to it. A TARGET ending in ] names one virtual output as messages show it, as in 'build/rows.txt[7]' or 'page[about]'. Without a TARGET, the root scope's defaults, or else every rule and no task. Consecutive targets that name no task are built together, and a task executes alone, once the targets before it are built",
     )
     parser.add_argument(
         "-C",
@@ -116,12 +116,46 @@ def main(args: list[str]) -> int:
         "-v",
         "--verbose",
         action="store_true",
-        help="print each command, as one string, before it runs",
+        help="print each command, as one string, before it runs, and before each rule's commands, why it executes: first-run, code (its recipe or a value it takes), inputs, added-inputs (a file its recipe reported), outputs, or always, then what changed",
     )
     parser.add_argument(
         "--watch",
         action="store_true",
         help="build the targets, then build them again whenever a file the last build read, or a directory it listed, changes, until interrupted. A change during a build stops it as SIGTERM does, and every task among the targets restarts on each change",
+    )
+    queries = parser.add_mutually_exclusive_group()
+    queries.add_argument(
+        "--list",
+        dest="query",
+        action="store_const",
+        const="--list",
+        help="print each rule, task, and group the project defines, with the first line of its docstring, or, given TARGETs, what each resolves to, executing no recipe. -j, -k, -q, and -v change nothing here",
+    )
+    queries.add_argument(
+        "--check",
+        dest="query",
+        action="store_const",
+        const="--check",
+        help="print each rule a build of the TARGETs would execute, as 'stale: RULE: REASON' with the reasons -v names, then each rule that may execute once those do, as 'after: RULE: after RULE, ...', executing no recipe and saving nothing but hashes. Exits 0 with stale rules, and 1 where an input is missing. -j, -k, -q, and -v change nothing here",
+    )
+    queries.add_argument(
+        "--inputs",
+        dest="query",
+        action="store_const",
+        const="--inputs",
+        help="print the absolute path of every input of the TARGETs' rules and tasks, one per line, in target order, each once: those each declares, then those its rule's last execution reported, and a FileStore's path for its virtual inputs, executing no recipe",
+    )
+    queries.add_argument(
+        "--outputs",
+        dest="query",
+        action="store_const",
+        const="--outputs",
+        help="print the absolute path of every output of the TARGETs' rules, one per line, in target order, each once, a FileStore's path standing for its virtual outputs, executing no recipe, so a script builds first, as in fac app && \"$(fac --outputs app)\"",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help='with --list or --check, print one JSON object instead of text, holding "root", the root\'s absolute path, "out", the output directory relative to it, and "records", one per rule and task, which a caller may parse',
     )
     # A cycle of a watch, which records in the state what it observed, for the watch to poll.
     parser.add_argument("--watched", action="store_true", help=argparse.SUPPRESS)
@@ -134,6 +168,15 @@ def main(args: list[str]) -> int:
         options = parser.parse_intermixed_args(args)
         if "" in (options.out, options.directory):
             parser.error("-C and --out take a directory, not an empty string")
+        query = options.query
+        if query is not None and options.watch:
+            parser.error(f"{query} builds nothing, so it takes no --watch")
+        if query is not None and bool(task_args):
+            parser.error(f"{query} executes no task, so it takes no arguments after --")
+        if options.json and query not in ("--list", "--check"):
+            parser.error("--json formats what --list or --check prints, so it takes one of them")
+        if query in ("--inputs", "--outputs") and not options.targets:
+            parser.error(f"{query} takes the targets whose {query[2:]} to print")
         if task_args is not None and not options.targets:
             parser.error("-- passes arguments to the tasks among the targets, which name none")
     except SystemExit as exit_:
@@ -185,7 +228,7 @@ def _invoke(options: argparse.Namespace, task_args: tuple[str, ...] | None) -> i
     """Run the invocation the parsed `options` ask for, end it on the closing line, and return its exit status."""
     start_dir = os.getcwd()
     start_s = time.perf_counter()
-    summary = Summary()
+    summary = Summary(is_query=options.query is not None)
     root = _resolve_root(options.directory) if options.directory is not None else start_dir
     if options.directory is not None:
         print(format_entering(root), file=sys.stderr)
@@ -290,6 +333,9 @@ def _run(
         try:
             take_lock()
             project = collect()
+            if options.query not in (None, "--check"):
+                _print_query(context, project, options.query, options.targets, options.json)
+                return
             with (
                 pin_status(sys.stderr) as status_cb,
                 capture_recipes(context) as (stdout, stderr),
@@ -307,12 +353,40 @@ def _run(
                     keep_going=options.keep_going,
                     task_args=task_args,
                 )
-                _build.build(invocation, project, options.targets)
+                if options.query is None:
+                    _build.build(invocation, project, options.targets)
+                    return
+                checked = _build.check(invocation, project, options.targets)
+            if options.json:
+                print(_query.format_check_json(project, context.state_path, root, out_dir, checked))
+                return
+            for line in _query.format_check(checked):
+                print(line)
         finally:
             if context.observed is not None and lock.is_held:
                 with contextlib.suppress(OSError):
                     context.observed.save(context.state_path)
             lock.give()
+
+
+def _print_query(
+    context: Context, project: _collect.Project, query: str, targets: list[str], is_json: bool
+) -> None:
+    """Print what the query flag `query` asks of `targets`, as JSON where `is_json`. Raises FacereError for a target in error."""
+    root = context.root
+    if is_json:
+        print(_query.format_list_json(project, context.state_path, root, context.out_dir, targets))
+        return
+    if query == "--inputs":
+        lines = _query.list_inputs(project, context.state_path, root, targets)
+    elif query == "--outputs":
+        lines = _query.list_outputs(project, root, targets)
+    elif targets:
+        lines = _query.list_targets(project, root, targets)
+    else:
+        lines = _query.list_names(project)
+    for line in lines:
+        print(line)
 
 
 def _calc_default_jobs() -> int:

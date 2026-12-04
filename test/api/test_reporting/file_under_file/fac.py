@@ -1,9 +1,9 @@
 import facere as fac
 
 
-@fac.rule
-def file(target: fac.Output = fac.out("x")):
-    open(target, "w").close()
+@fac.task
+def file():
+    fac.write_text(fac.out("x"), "")
 
 
 @fac.rule

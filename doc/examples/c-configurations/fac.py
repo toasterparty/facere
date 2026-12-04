@@ -19,16 +19,22 @@ PROGRAM_NAME = "app.exe" if sys.platform == "win32" else "app"
 
 OBJECT_FILE_RULES = []
 APP_RULES = []
+RUN_TASKS = []
+# Each configuration is a scope, so its rules and task answer to names such as `release.app`, and
+# `scope.out` places their outputs in its own directory, such as `build/release/`.
 for config in CONFIGS:
+    scope = fac.scope(config)
     objects = []
     for source in SOURCES:
-        obj = fac.out(f"{config}/{source}", ".o")
-        OBJECT_FILE_RULES.append({"source": source, "obj": obj, "cflags": CONFIGS[config]})
+        obj = scope.out(source, ".o")
+        OBJECT_FILE_RULES.append(
+            {"scope": scope, "source": source, "obj": obj, "cflags": CONFIGS[config]}
+        )
         objects.append(obj)
-    APP_RULES.append({"objects": objects, "program": fac.out(f"{config}/{PROGRAM_NAME}")})
+    program = scope.out(PROGRAM_NAME)
+    APP_RULES.append({"scope": scope, "objects": objects, "program": program})
+    RUN_TASKS.append({"scope": scope, "program": program})
 
-DEBUG_PROGRAM = fac.out(f"debug/{PROGRAM_NAME}")
-RELEASE_PROGRAM = fac.out(f"release/{PROGRAM_NAME}")
 # A link holds a whole program in memory, so one executes at a time, while the compiles use every CPU.
 LINKS = fac.pool(1)
 
@@ -43,26 +49,28 @@ def parse_depfile(path):
 
 # Editing a header executes the compiles whose depfiles list it, in each configuration.
 @fac.rule(each=OBJECT_FILE_RULES)
-def object_file(source: fac.Input, obj: fac.Output, cflags):
+def object_file(scope: fac.Scope, source: fac.Input, obj: fac.Output, cflags):
     fac.run(CC, WARNINGS, cflags, "-MD", "-MF", f"{obj}.d", "-c", source, "-o", obj)
     fac.add_inputs(parse_depfile(f"{obj}.d"))
 
 
-# `fac build/release/app` names one program by its path, and builds only what it needs.
+# `fac release.app`, or `fac build/release/app` by its path, builds one program and only what it
+# needs. Being a default of its scope, it is also what `fac release` builds, and `fac '*.app'`
+# builds every configuration's.
 @fac.rule(each=APP_RULES, default=True, pool=LINKS)
-def app(objects: list[fac.Input], program: fac.Output):
+def app(scope: fac.Scope, objects: list[fac.Input], program: fac.Output):
     fac.run(CC, objects, "-o", program)
 
 
-@fac.task
-def run_debug(args: fac.Args, program: fac.Input = DEBUG_PROGRAM):
+# `fac release.run -- a b` builds the release if stale, then runs it with what follows `--`.
+@fac.task(each=RUN_TASKS)
+def run(scope: fac.Scope, args: fac.Args, program: fac.Input):
     fac.run(program, args)
 
 
-# `fac run_release -- a b` builds the release if stale, then runs it with what follows `--`.
-@fac.task
-def run_release(args: fac.Args, program: fac.Input = RELEASE_PROGRAM):
-    fac.run(program, args)
+# A group names targets as the command line writes them, so `fac run -- a b` runs every
+# configuration's program in turn, each with what follows `--`.
+fac.group("run", "*.run")
 
 
 @fac.task

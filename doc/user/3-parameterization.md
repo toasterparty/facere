@@ -63,7 +63,7 @@ def page(source: fac.Input, html: fac.Output, base_url):
 
 `fac build/production/pages/about.html` builds one page of one configuration, and `fac page` builds every page of both. Changing the production URL executes only the production pages. [Building a C program](./9-building-c.md#debug-and-release) applies this to debug and release.
 
-*(planned)* `fac.scope("release")` gives a configuration a name of its own, as in `fac server.release` or `fac '*.release'`. Each row carries its scope to a parameter annotated `fac.Scope`, and `scope.out(source, ".html")` places the output in the scope's directory, so configurations stay plain rows.
+*(0.4)* `fac.scope("production")` gives a configuration a name of its own, so `fac production.page` builds the production pages. Each row carries its scope to a parameter annotated `fac.Scope`, and `scope.out(source, ".html")` places the output in the scope's directory, so configurations stay plain rows. *(0.4)* A scope's name alone builds its defaults, else every rule in it, as in `fac server.release`, and a pattern reaches one scope in each, as in `fac '*.release'`. *(0.4)* `fac.group("all", "*.debug", "*.release", default=True)` names a group of targets, each written as on the command line, so a bare `fac` builds every configuration, and `scope.group` names one inside a scope.
 
 `--out` instead keeps the same rules and values apart in another directory, as for a CI job.
 

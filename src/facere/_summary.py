@@ -39,11 +39,13 @@ _LEADS = {
 class Summary:
     """What an invocation did.
 
-    `failed` counts the rules and tasks that failed. `ended` holds one note per recipe that an interrupt or a stop ended, and `unsettled` one warning per rule that an input changing during its recipe left stale twice in a row.
+    `failed` counts the rules and tasks that failed. `ended` holds one note per recipe that an interrupt or a stop ended, and `unsettled` one warning per rule that an input changing during its recipe left stale twice in a row. `is_query` holds for a query mode, such as --list, which builds nothing, so its closing line says nothing of work. `stale` counts the rules --check found stale.
     """
 
+    is_query: bool = False
     tasks_run: int = 0
     rules_run: int = 0
+    stale: int = 0
     outputs_current: int = 0
     failed: int = 0
     ended: list[Diagnostic] = field(default_factory=list)
@@ -63,8 +65,10 @@ def format_summary(summary: Summary, elapsed_s: float, outcome: Outcome) -> str:
     ]
     if ran:
         sections.append(f"Executed {' and '.join(ran)}")
-    elif outcome is Outcome.FINISHED:
+    elif outcome is Outcome.FINISHED and not summary.is_query:
         sections.append("No work to do")
+    if summary.stale:
+        sections.append(f"{_format_count(summary.stale, 'rule')} stale")
     if summary.outputs_current:
         sections.append(f"{_format_count(summary.outputs_current, 'output')} up to date")
     return ". ".join(sections) + "."
