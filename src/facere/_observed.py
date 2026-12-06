@@ -1,4 +1,4 @@
-"""What a cycle of a watch observed, saved in the state so the watch knows what to poll: each file it read with the hash of what it found, each directory it listed with its entries, and which of those lie in a declared output, so the watch tells Facere's own writes from an edit.
+"""What a cycle of a watch observed, saved in the state so the watch knows what to poll: each file it read with the hash of what it found, each directory it listed with its entries, or a digest of them past MAX_RECORDED_ENTRIES, and which of those lie in a declared output, so the watch tells Facere's own writes from an edit.
 
 Only a cycle records it, since an invocation that built nothing leaves no output directory, while a cycle must leave what to wait on. A hidden path is never kept, so it never starts a cycle.
 """
@@ -15,6 +15,9 @@ from facere._state import ABSENT
 # The hash of a file collection read that changed before it was hashed. It matches no content, so the watch starts a
 # cycle at once.
 _MOVED = "?"
+
+MAX_RECORDED_ENTRIES = 256
+"""The most entries the record keeps of a directory by name. It keeps one with more as a digest of them."""
 
 
 class Observed:
@@ -62,10 +65,10 @@ class Observed:
         excluded: Iterable[str],
     ) -> None:
         """Add what a batch observed, leaving out `excluded`. Call it before _resolve_reads, whose hashes it must not replace."""
-        for path in absent:
-            if path not in files:
-                self.files[path] = ABSENT
         # A file collection read that changed since stays changed until a collection reads it again.
+        for path in absent:
+            if path not in files and self.files.get(path) != _MOVED:
+                self.files[path] = ABSENT
         for path, digest in files.items():
             if self.files.get(path) != _MOVED:
                 self.files[path] = digest
@@ -96,7 +99,7 @@ class Observed:
             self._resolve_reads(HashCache({}))
         observation = _state.Observation(
             {path: digest for path, digest in self.files.items() if not is_hidden(path)},
-            {path: digest for path, digest in self.dirs.items() if not is_hidden(path)},
+            {path: _cap(entries) for path, entries in self.dirs.items() if not is_hidden(path)},
             frozenset(path for path in self.outputs if not is_hidden(path)),
         )
         saved = None
@@ -136,6 +139,9 @@ def note_listed(observed: Observed, context: Context, path: str) -> None:
 
 
 def _find_project_path(context: Context, path: str) -> str | None:
+    """Return the absolute `path` as normalize returns it, the root itself included, where it is the project's own."""
+    if path == context.root:
+        return "."
     relative = find_project_path(context.root, context.out_dir, path)
     return None if relative is None or is_hidden(relative) else relative
 
@@ -147,6 +153,12 @@ def _find_within(paths: set[str], outputs: Iterable[str], dirs: Container[str]) 
     if not prefixes:
         return exact
     return exact | {path for path in paths if path.startswith(prefixes)}
+
+
+def _cap(entries: tuple[str, ...]) -> tuple[str, ...] | str:
+    if len(entries) > MAX_RECORDED_ENTRIES:
+        return _state.calc_entries_digest(entries)
+    return entries
 
 
 def _merge(saved: _state.Observation, observation: _state.Observation) -> _state.Observation:

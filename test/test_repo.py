@@ -116,10 +116,3 @@ def test_every_public_name_but_main_appears_in_a_running_example() -> None:
             )
 
     assert set(facere.__all__) - used == {"main"}
-
-
-def test_hatch_reads_the_version_from_the_file_a_release_rewrites() -> None:
-    match = re.search(r'^VERSION_FILE = "(.+)"$', _read("fac.py"), re.M)
-    assert match is not None
-
-    assert match[1] == _read_pyproject()["tool"]["hatch"]["version"]["path"]

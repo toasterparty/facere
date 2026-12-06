@@ -25,7 +25,7 @@ from facere._context import (
 from facere._define import Definition, define_all, diagnose
 from facere._diagnostics import Diagnostic, FacereError, Note
 from facere._engine import Graph, Step
-from facere._fingerprint import hash_fingerprints, hash_store_codes
+from facere._fingerprint import Fingerprint, hash_fingerprints, hash_store_codes
 from facere._hash import UnhashableValueError, calc_value_digest
 from facere._load import Loader, validate_imports
 from facere._names import Group, Names, ScopeEntry, build_group, calc_target, join_name
@@ -35,7 +35,7 @@ from facere._virtuals import DeclaredStore, SourceEntry, Stores, VirtualEntry, f
 
 @dataclass(frozen=True, slots=True)
 class Project:
-    """A root's rules and tasks, from the `fac_pys` it loaded, in load order. `by_name` maps each dotted name to its definitions, none for the name of a rule whose each= is empty, and holds no definition whose directory gives no name. `groups` holds each group, in declaration order. `scopes` maps the target of each scope, of a directory holding a fac.py or of a fac.Scope value a definition or group lies in, as calc_target returns it, to its entry, and `names` resolves the names of definitions, groups, and scopes to what they build. `graph` holds one step per definition, in order, whose keys are paths as normalize returns them and the engine keys of virtual outputs, `pool_sizes` how many steps of each pool the graph names may run at once, and `producers_by_key` maps the path key of each output to its rule.
+    """A root's rules and tasks, from the `fac_pys` it loaded, in load order. `by_name` maps each dotted name to its definitions, none for the name of a rule whose each= is empty, and holds no definition whose directory gives no name. `groups` holds each group, in declaration order. `scopes` maps the target of each scope, of a directory holding a fac.py or of a fac.Scope value a definition or group lies in, as calc_target returns it, to its entry, and `names` resolves the names of definitions, groups, and scopes to what they build. `graph` holds one step per definition, in order, whose keys are paths as normalize returns them and the engine keys of virtual outputs, whose digest is that of the rule's fingerprint, by rule in `fingerprints`, `pool_sizes` how many steps of each pool the graph names may run at once, and `producers_by_key` maps the path key of each output to its rule.
 
     `stores` holds each store a rule declares a virtual output of, by id, `virtuals` each virtual output by engine key, `sources` each virtual source by engine key, and `file_stores` the id of each FileStore by the path key of its file. `_virtual_targets` maps how messages show each virtual output a rule writes to its engine key.
     """
@@ -47,6 +47,7 @@ class Project:
     scopes: dict[str, ScopeEntry]
     names: Names
     graph: Graph
+    fingerprints: dict[Definition, Fingerprint]
     pool_sizes: dict[str, int]
     producers_by_key: dict[str, Definition]
     shared_modules: frozenset[str]
@@ -145,7 +146,7 @@ def _collect(context: Context, loader: Loader) -> Project:
     related = _map_related_outputs(definitions, outputs_by_key)
     file_store_outputs = _map_file_store_outputs(stores, writers)
     store_codes = hash_store_codes(context, stores, users, trees, errors)
-    code_digests = hash_fingerprints(
+    fingerprints = hash_fingerprints(
         context, definitions, producers_by_key.keys(), stores, store_codes, trees, errors
     )
     _validate_inputs(
@@ -159,7 +160,7 @@ def _collect(context: Context, loader: Loader) -> Project:
         for number, definition in enumerate(definitions)
         if definition.pool is not None
     }
-    graph = _build_graph(definitions, related, file_store_outputs, code_digests, pools)
+    graph = _build_graph(definitions, related, file_store_outputs, fingerprints, pools)
     if graph.cycle is not None:
         raise FacereError(_build_cycle_error(definitions, graph.cycle, related, file_store_outputs))
     shared_modules = frozenset(
@@ -183,6 +184,7 @@ def _collect(context: Context, loader: Loader) -> Project:
         scopes,
         Names(loaded.fac_pys, definitions, empty_names, groups, scopes),
         graph,
+        fingerprints,
         pool_sizes,
         producers_by_key,
         shared_modules,
@@ -331,7 +333,7 @@ def _build_graph(
     definitions: tuple[Definition, ...],
     related: dict[str, tuple[str, ...]],
     file_store_outputs: dict[str, tuple[str, ...]],
-    code_digests: dict[Definition, bytes],
+    fingerprints: dict[Definition, Fingerprint],
     pools: dict[Pool, str],
 ) -> Graph:
     """Return a step per definition, ordered after the rule of each output related to a path the definition must have built first, and of each virtual output of a FileStore whose file it inputs. Only an input's own content makes its step stale, so every other related output is order-only."""
@@ -349,9 +351,10 @@ def _build_graph(
             order_only = tuple(
                 dict.fromkeys(path for path in (*order_only, *outputs) if path not in inputs)
             )
+        fingerprint = fingerprints.get(definition)
         steps.append(
             Step(
-                code_digests.get(definition, b"").hex(),
+                "" if fingerprint is None else fingerprint.calc_digest(),
                 (*definition.inputs, *definition.virtual_inputs, *definition.virtual_sources),
                 order_only,
                 definition.keys,

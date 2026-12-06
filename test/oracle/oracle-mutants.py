@@ -27,7 +27,7 @@ MUTANTS = {
     ),
     "values-unhashed": (
         "_fingerprint.py",
-        '            ("parameter", definition.values, output_keys),\n',
+        '        ("parameter", definition.values, output_keys),\n',
         "",
     ),
     "globals-unhashed": (
@@ -45,15 +45,19 @@ MUTANTS = {
         "        if ast.get_docstring(inner, clean=False) is not None:",
         "        if False:",
     ),
-    "env-unhashed": ("_fingerprint.py", '        feed(digest, b"env", env)\n', ""),
+    "env-unhashed": (
+        "_fingerprint.py",
+        '        "env": repr(sorted(settings.env.items())),',
+        '        "env": "",',
+    ),
     "epoch-unhashed": (
         "_fingerprint.py",
-        '        feed(digest, b"epoch", str(settings.epoch).encode())\n',
-        "",
+        '        "epoch": str(settings.epoch),',
+        '        "epoch": "",',
     ),
     "paths-unhashed": (
         "_fingerprint.py",
-        '            ("path parameter", definition.path_values, None),\n',
+        '        ("path parameter", definition.path_values, None),\n',
         "",
     ),
     "input-content-unhashed": (

@@ -1,4 +1,4 @@
-"""Fingerprints: the digest of what collection knows of each rule, its code, values, and paths, the code of each store it writes to, the project's variables, and its epoch."""
+"""Fingerprints: the digest of what collection knows of each rule, its code, values, and paths, the code of each store it writes to, the project's variables, and its epoch, kept in parts, so -v can name the part that changed."""
 
 from __future__ import annotations
 
@@ -9,9 +9,10 @@ import os
 import posixpath
 import sys
 import types
-from collections.abc import Callable, Container
+from collections.abc import Callable, Container, Sequence
+from typing import NamedTuple
 
-from facere._context import Context, calc_path_key, find_project_path
+from facere._context import Context, Settings, calc_path_key, find_project_path
 from facere._define import Definition, diagnose
 from facere._diagnostics import Diagnostic
 from facere._hash import (
@@ -26,8 +27,54 @@ from facere._hash import (
 from facere._load import is_project_code
 from facere._virtuals import Stores
 
-_FINGERPRINT_FORMAT = b"facere fingerprint 8"
+_FINGERPRINT_FORMAT = b"facere fingerprint 9"
 _UNREADABLE_SOURCE = (OSError, LookupError, SyntaxError, ValueError)
+# A Python minor release may change what the same code does, and changes its syntax trees.
+_PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
+# Joins the parts a fingerprint's digest is taken over, since no name or hex digest holds it.
+_SEPARATOR = "\0"
+
+
+class Fingerprint(NamedTuple):
+    """A rule's fingerprint in parts, each a sha256 hex digest: `code`, of its recipe's syntax trees, the module constants and closure variables it reads, and the code of each store it writes to; `values`, of the argument of each parameter but a fac.Scope, by name in parameter order; and `settings`, those every rule shares, by name: the project's `env`, its `epoch`, and the Python minor version, `python`."""
+
+    code: str
+    values: tuple[tuple[str, str], ...]
+    settings: tuple[tuple[str, str], ...]
+
+    def to_parts(self) -> tuple[tuple[str, str], ...]:
+        """Return each part by name, as the state keeps them: `code`, each value, then each setting, so a parameter may share a setting's name."""
+        return (("code", self.code), *self.values, *self.settings)
+
+    def calc_digest(self) -> str:
+        """Return the hex digest of every part, which a rule's record keeps as its fingerprint."""
+        joined = _SEPARATOR.join(item for pair in self.to_parts() for item in pair)
+        return hashlib.sha256(_FINGERPRINT_FORMAT + joined.encode()).hexdigest()
+
+
+class _Function(NamedTuple):
+    """What a rule's fingerprint takes from its recipe's function alone: the hex digest of its code, or None where it can't be hashed, and its parameters' names in order."""
+
+    code: str | None
+    parameters: tuple[str, ...]
+
+
+def find_changed_values(
+    recorded: Sequence[tuple[str, str]] | None, current: Fingerprint
+) -> tuple[str, ...] | None:
+    """Return the name of each value and setting whose part of `current` differs from the `recorded` parts, as to_parts gives them, values first in parameter order, then settings. Return None where the code differs or nothing is recorded, since a recipe's code decides what its values mean."""
+    if recorded is None or recorded[0] != ("code", current.code):
+        return None
+    # By position, since a parameter may share a setting's name.
+    settings_start = len(recorded) - len(current.settings)
+    recorded_values = dict(recorded[1:settings_start])
+    changed = [name for name, digest in current.values if recorded_values.get(name) != digest]
+    changed.extend(
+        name
+        for (name, digest), old in zip(current.settings, recorded[settings_start:], strict=True)
+        if (name, digest) != old
+    )
+    return tuple(changed)
 
 
 def hash_store_codes(
@@ -87,39 +134,85 @@ def hash_fingerprints(
     store_codes: dict[str, str],
     trees: dict[str, ast.Module],
     errors: list[Diagnostic],
-) -> dict[Definition, bytes]:
+) -> dict[Definition, Fingerprint]:
     """Return each rule's fingerprint of what collection knows: its code, values, and paths, the code of the store of each virtual output it writes, the project's variables, and its epoch. A task records nothing, so neither hashes nor checks its values."""
-    function_digests: dict[Callable[..., object], hashlib._Hash | None] = {}
-    digests: dict[Definition, bytes] = {}
-    settings = context.settings
-    env = repr(sorted(settings.env.items())).encode()
+    functions: dict[Callable[..., object], _Function] = {}
+    fingerprints: dict[Definition, Fingerprint] = {}
+    settings = _hash_settings(context.settings)
     for definition in definitions:
         if definition.is_task:
             continue
-        if definition.fn not in function_digests:
-            function_digests[definition.fn] = _hash_function(
+        if definition.fn not in functions:
+            functions[definition.fn] = _hash_function(
                 context, definition, output_keys, trees, errors
             )
-        function_digest = function_digests[definition.fn]
-        digest = function_digest.copy() if function_digest is not None else hashlib.sha256()
-        feed(digest, b"env", env)
-        feed(digest, b"epoch", str(settings.epoch).encode())
-        written = {stores.entries[key][0] for key in definition.virtual_outputs}
-        for store_id in sorted(written):
-            feed(digest, b"store", store_codes.get(store_id, "").encode())
-        problems = []
-        lambdas: list[types.FunctionType] = []
-        for kind, values, keys in (
-            ("parameter", definition.values, output_keys),
-            ("text parameter", definition.text_values, None),
-            ("path parameter", definition.path_values, None),
-        ):
-            problems.extend(_feed_values(context, digest, kind, values, keys, lambdas))
-        problems.extend(_feed_lambdas(context, digest, lambdas, trees))
+        function = functions[definition.fn]
+        values, problems = _hash_values(context, definition, function, output_keys, trees)
         errors.extend(diagnose(definition, f"{definition.label} {problem}") for problem in problems)
-        if function_digest is not None and not problems:
-            digests[definition] = digest.digest()
-    return digests
+        if function.code is None or problems:
+            continue
+        code = _hash_code(function.code, definition, stores, store_codes)
+        fingerprints[definition] = Fingerprint(code, values, settings)
+    return fingerprints
+
+
+def _hash_settings(settings: Settings) -> tuple[tuple[str, str], ...]:
+    """Return the parts every rule's fingerprint shares, by name: the variables fac.env sets, the epoch, and the Python minor version."""
+    texts = {
+        "env": repr(sorted(settings.env.items())),
+        "epoch": str(settings.epoch),
+        "python": _PYTHON_VERSION,
+    }
+    hashed = []
+    for name, text in texts.items():
+        digest = hashlib.sha256(_FINGERPRINT_FORMAT)
+        feed(digest, name.encode(), text.encode())
+        hashed.append((name, digest.hexdigest()))
+    return tuple(hashed)
+
+
+def _hash_code(
+    function_code: str, definition: Definition, stores: Stores, store_codes: dict[str, str]
+) -> str:
+    """Return the code part of the fingerprint of `definition`, whose function's code digests to `function_code`: that, joined by the code of each store it writes to."""
+    written = {stores.entries[key][0] for key in definition.virtual_outputs}
+    if not written:
+        return function_code
+    digest = hashlib.sha256(_FINGERPRINT_FORMAT)
+    feed(digest, b"function", function_code.encode())
+    for store_id in sorted(written):
+        feed(digest, b"store", store_codes.get(store_id, "").encode())
+    return digest.hexdigest()
+
+
+def _hash_values(
+    context: Context,
+    definition: Definition,
+    function: _Function,
+    output_keys: Container[str],
+    trees: dict[str, ast.Module],
+) -> tuple[tuple[tuple[str, str], ...], list[str]]:
+    """Return the digest of the argument of each parameter of `definition` that joins its fingerprint, by name in parameter order, and what's wrong with them."""
+    kinds = (
+        ("parameter", definition.values, output_keys),
+        ("text parameter", definition.text_values, None),
+        ("path parameter", definition.path_values, None),
+    )
+    hashed = []
+    problems = []
+    for name in function.parameters:
+        for kind, values, keys in kinds:
+            if name not in values:
+                continue
+            digest = hashlib.sha256(_FINGERPRINT_FORMAT)
+            lambdas: list[types.FunctionType] = []
+            problems.extend(
+                _feed_values(context, digest, kind, {name: values[name]}, keys, lambdas)
+            )
+            if lambdas:
+                problems.extend(_feed_lambdas(context, digest, lambdas, trees))
+            hashed.append((name, digest.hexdigest()))
+    return tuple(hashed), problems
 
 
 def _hash_function(
@@ -128,13 +221,12 @@ def _hash_function(
     output_keys: Container[str],
     trees: dict[str, ast.Module],
     errors: list[Diagnostic],
-) -> hashlib._Hash | None:
-    """Return a digest of the code of a rule's recipe and of the function it wraps through `__wrapped__`, which the user decorated, and of what each reads: module constants, a shared module's attributes, and closure variables. Their defaults are the rule's parameters, so join the fingerprint as its values."""
+) -> _Function:
+    """Return the digest of the code of a rule's recipe and of the function it wraps through `__wrapped__`, which the user decorated, and of what each reads: module constants, a shared module's attributes, and closure variables. Their defaults are the rule's parameters, so join the fingerprint as its values."""
     fn = definition.fn
     assert isinstance(fn, types.FunctionType)
+    parameters = tuple(inspect.signature(fn).parameters)
     digest = hashlib.sha256(_FINGERPRINT_FORMAT)
-    # A Python minor release may change what the same code does, and changes its syntax trees.
-    feed(digest, b"python", f"{sys.version_info.major}.{sys.version_info.minor}".encode())
     problems = []
     lambdas: list[types.FunctionType] = []
 
@@ -158,7 +250,7 @@ def _hash_function(
             problems.extend(_feed_values(context, digest, kind, named, output_keys, lambdas))
     problems.extend(_feed_lambdas(context, digest, lambdas, trees))
     errors.extend(diagnose(definition, f"function {fn.__name__} {problem}") for problem in problems)
-    return None if problems else digest
+    return _Function(None if problems else digest.hexdigest(), parameters)
 
 
 def _find_recipe_code(fn: types.FunctionType) -> list[types.FunctionType]:

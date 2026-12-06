@@ -14,7 +14,7 @@ import tomllib
 from collections.abc import Callable
 from functools import cache
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import facere as fac
 import release
@@ -23,7 +23,6 @@ import release
 # what that release supports. Read by .github/actions/setup-fac/action.yml, so keep it on one line.
 MINIMUM_FACERE = "0.3.0"
 
-VERSION_FILE = "src/facere/_version.py"
 DIST = "build/dist"
 
 RELEASE_DIR = "build/release"
@@ -49,10 +48,16 @@ def _validate_released_facere() -> None:
     )
 
 
+@cache
+def _load_pyproject() -> dict[str, Any]:
+    """Return the pyproject.toml beside this file, which Hatch builds from, wherever `fac` runs."""
+    with open(Path(__file__).resolve().parent / "pyproject.toml", "rb") as file:
+        return tomllib.load(file)
+
+
 def _find_package_files() -> list[str]:
     """Return what the sdist holds, as pyproject.toml's only-include lists it, less caches and build outputs."""
-    with open("pyproject.toml", "rb") as file:
-        included = tomllib.load(file)["tool"]["hatch"]["build"]["targets"]["sdist"]["only-include"]
+    included = _load_pyproject()["tool"]["hatch"]["build"]["targets"]["sdist"]["only-include"]
     paths = ["pyproject.toml", ".gitignore"]
     for top in included:
         for path in [top, *glob.glob(f"{top}/**", recursive=True, include_hidden=True)]:
@@ -155,6 +160,7 @@ def _build_release_in(scratch: str, version: str, version_file: str) -> None:
 fac.minimum_version(MINIMUM_FACERE)
 _validate_released_facere()
 PACKAGE_FILES = _find_package_files()
+VERSION_FILE = _load_pyproject()["tool"]["hatch"]["version"]["path"]
 
 
 @fac.task(default=True)

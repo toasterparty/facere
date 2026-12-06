@@ -3,11 +3,14 @@
 import json
 import signal
 import sys
+import threading
+from collections.abc import Set as AbstractSet
 from pathlib import Path
 
 import pytest
 
-from facere import _state
+from facere import _build, _engine, _state, _stores
+from facere._collect import Project
 from facere._observed import calc_watch_key
 
 from ..helpers import Fac, closing_line, edit, mask_elapsed, start_fac, state_dir, wait_for
@@ -589,6 +592,84 @@ def test_a_rule_inputting_a_file_store_path_flushes_that_store_alone_before_it(
         "log.read",
         "log.stamp",
     ]
+
+
+class _StallingLock:
+    """A lock whose holder, once `stalling` names its thread, waits just after giving it back until `resume` is set, so another thread takes the lock first."""
+
+    def __init__(self, resume: threading.Event) -> None:
+        self._lock = threading.Lock()
+        self._resume = resume
+        self.stalling: int | None = None
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        return self._lock.acquire(blocking, timeout)
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    def release(self) -> None:
+        self._lock.release()
+        if self.stalling == threading.get_ident():
+            self.stalling = None
+            self._resume.wait(timeout=30)
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, *_: object) -> None:
+        self.release()
+
+
+@pytest.mark.project("flush")
+def test_a_file_store_flushed_for_a_rule_inputting_its_path_holds_the_value_of_the_writer_settled_last(
+    root: Path, fac: Fac, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The worker given the last writer's Built stalls once it gives the builder's mutex back, until
+    # the other worker, checking `shout`, starts the FileStore's flush: the order a slow thread risks.
+    flushing = threading.Event()
+    mutex = _StallingLock(flushing)
+    builts = 0
+    init = _build._Builder.__init__
+    poll = _engine.Engine.poll
+    flush = _stores.StoreBatch.flush
+
+    def init_stalling(
+        self: _build._Builder,
+        invocation: _build.Invocation,
+        project: Project,
+        *,
+        is_dry: bool = False,
+    ) -> None:
+        init(self, invocation, project, is_dry=is_dry)
+        self._mutex = mutex  # ty: ignore[invalid-assignment]
+        self._wake = threading.Condition(mutex)  # ty: ignore[invalid-argument-type]
+
+    def poll_stalling(self: _engine.Engine) -> _engine.Event:
+        nonlocal builts
+        event = poll(self)
+        if type(event) is _engine.Built:
+            builts += 1
+            if builts == 2:
+                mutex.stalling = threading.get_ident()
+        return event
+
+    def flush_noting(
+        self: _stores.StoreBatch, stores: AbstractSet[str] | None = None
+    ) -> _stores.Flushed:
+        if stores is not None:
+            flushing.set()
+        return flush(self, stores)
+
+    monkeypatch.setattr(_build._Builder, "__init__", init_stalling)
+    monkeypatch.setattr(_engine.Engine, "poll", poll_stalling)
+    monkeypatch.setattr(_stores.StoreBatch, "flush", flush_noting)
+
+    result = fac("-j2", "shout")
+
+    assert flushing.is_set()
+    assert result.err == "Finished in <elapsed>. Executed 3 rules.\n"
+    assert (root / "build" / "shout.txt").read_text() == "A=FIRST\nP=PAIR\n"
 
 
 @pytest.mark.project("flush")

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterable
+from dataclasses import dataclass, field
 
 from facere import _state
 from facere._cache import Entry, Listing, poll_directory, poll_file
@@ -27,9 +28,18 @@ _QUIET_S = 0.1
 # interrupted itself.
 _INTERRUPT_WAIT_S = 2.0
 
-_Seen = str | tuple[str, ...]
+
+@dataclass(frozen=True, slots=True)
+class _Digested:
+    """A directory the record keeps as calc_entries_digest of its entries, compared by that digest alone. `entries` are those a listing with that digest gave, or None where this process saw none."""
+
+    digest: str
+    entries: tuple[str, ...] | None = field(compare=False)
+
+
+_Seen = str | tuple[str, ...] | _Digested
 # What a look found of a path: a file's hash, or ABSENT where none was there, or a directory's entries, none where
-# none was there, since a directory gone lists as an empty one does.
+# none was there, since a directory gone lists as an empty one does, digested where the record keeps them so.
 _Change = tuple[_Seen, _Seen]
 # What a path held before a change, and after it, never the same.
 
@@ -58,10 +68,13 @@ class _Supervisor:
         self._signals = signals
         self._file_systems = FileSystems()
         self._files: dict[str, str] = {}
-        self._dirs: dict[str, tuple[str, ...]] = {}
+        self._dirs: dict[str, tuple[str, ...] | str] = {}
         self._outputs: frozenset[str] = frozenset()
         self._file_looks: dict[str, Entry | None] = {}
         self._dir_looks: dict[str, Listing | None] = {}
+        # Each directory the last cycle recorded as a digest, with the entries of the listing that first matched it, so
+        # the line starting a cycle can name the files added to it or removed from it.
+        self._matched: dict[str, _Digested] = {}
         # The digest of the observation loaded last, which changes whenever a cycle saves another.
         self._loaded_digest: str | None = None
         # Each path, keyed as _calc_looked keys it, whose change started a cycle that did not finish, with what it held
@@ -94,8 +107,9 @@ class _Supervisor:
                 self._handed.clear()
             else:
                 self._handed.update(handed)
-            print(WATCHING, file=sys.stderr, flush=True)
+            # Loaded first, so a change made once the line is out is told from what the cycle recorded by name.
             self._load()
+            print(WATCHING, file=sys.stderr, flush=True)
             found = self._wait_for_change(moved)
             if found is None:
                 return Outcome.STOPPED
@@ -179,6 +193,22 @@ class _Supervisor:
             path: self._file_looks.get(path) or entries.get(path) for path in self._files
         }
         self._dir_looks = {path: self._dir_looks.get(path) for path in self._dirs}
+        self._match_digested()
+
+    def _match_digested(self) -> None:
+        """Keep, for each directory recorded as a digest, the entries of a listing with that digest, looking at it now where none is kept yet."""
+        start_ns = time.time_ns()
+        matched = {}
+        for path, recorded in self._dirs.items():
+            if not isinstance(recorded, str):
+                continue
+            kept = self._matched.get(path)
+            if kept is None or kept.digest != recorded:
+                self._dir_looks[path] = self._look_dir(path, self._dir_looks[path], start_ns)
+                kept = _calc_digested(self._dir_looks[path])
+            if kept.digest == recorded:
+                matched[path] = kept
+        self._matched = matched
 
     def _wait_for_change(self, moved: dict[str, _Change]) -> dict[str, _Change] | None:
         """Wait until what differs from what the last cycle observed has stopped changing, and return each change with those in `moved`, what changed during that cycle, or None once a stop is asked for. A cycle a change stopped is followed at once."""
@@ -217,33 +247,49 @@ class _Supervisor:
                 self._file_looks[path] = self._look_file(path, self._file_looks[path], start_ns)
         for path in self._dirs:
             if path not in skipped:
-                absolute = os.path.join(self._root, path)
-                last = self._dir_looks[path]
-                self._dir_looks[path] = poll_directory(absolute, last, start_ns, self._file_systems)
+                self._dir_looks[path] = self._look_dir(path, self._dir_looks[path], start_ns)
 
     def _look_file(self, path: str, last: Entry | None, start_ns: int) -> Entry | None:
         absolute = os.path.join(self._root, path)
         return poll_file(absolute, last, start_ns, self._file_systems)
 
+    def _look_dir(self, path: str, last: Listing | None, start_ns: int) -> Listing | None:
+        absolute = os.path.join(self._root, path)
+        return poll_directory(absolute, last, start_ns, self._file_systems)
+
     def _calc_looked(self, *, is_cycling: bool) -> dict[str, _Seen]:
         """Return what each path held as last looked at, which while `is_cycling` leaves out the outputs. A directory's path ends in `/`."""
         return self._build_keyed(
             ((path, _get_digest(look)) for path, look in self._file_looks.items()),
+            ((path, self._calc_looked_dir(path, look)) for path, look in self._dir_looks.items()),
+            is_cycling=is_cycling,
+        )
+
+    def _calc_looked_dir(self, path: str, look: Listing | None) -> _Seen:
+        if isinstance(self._dirs[path], str):
+            return _calc_digested(look)
+        return _get_listed_entries(look)
+
+    def _calc_observed(self, *, is_cycling: bool) -> dict[str, _Seen]:
+        """Return what the last cycle observed of each path, keyed as _calc_looked keys them."""
+        return self._build_keyed(
+            self._files.items(),
             (
-                (path, () if look is None else look.entries)
-                for path, look in self._dir_looks.items()
+                (path, self._get_observed_dir(path, recorded))
+                for path, recorded in self._dirs.items()
             ),
             is_cycling=is_cycling,
         )
 
-    def _calc_observed(self, *, is_cycling: bool) -> dict[str, _Seen]:
-        """Return what the last cycle observed of each path, keyed as _calc_looked keys them."""
-        return self._build_keyed(self._files.items(), self._dirs.items(), is_cycling=is_cycling)
+    def _get_observed_dir(self, path: str, recorded: tuple[str, ...] | str) -> _Seen:
+        if not isinstance(recorded, str):
+            return recorded
+        return self._matched.get(path) or _Digested(recorded, None)
 
     def _build_keyed(
         self,
         files: Iterable[tuple[str, str]],
-        dirs: Iterable[tuple[str, tuple[str, ...]]],
+        dirs: Iterable[tuple[str, _Seen]],
         *,
         is_cycling: bool,
     ) -> dict[str, _Seen]:
@@ -266,17 +312,21 @@ class _Supervisor:
         }
 
     def _format_change(self, changes: dict[str, _Change]) -> str:
-        """Return the line starting a cycle, which names the one file `changes` modified, added, or removed, relative to the working directory, or counts the files. A directory's change counts as the files added to it or removed from it."""
+        """Return the line starting a cycle, which names the one file `changes` modified, added, or removed, relative to the working directory, or counts the files. A directory's change counts as the files added to it or removed from it, or where the entries it held before are unknown, as one file, the directory itself."""
         files: set[str] = set()
         for path, (before, after) in changes.items():
             if not path.endswith("/"):
                 files.add(path)
                 continue
-            assert isinstance(before, tuple) and isinstance(after, tuple)
             directory = path.removesuffix("/")
+            before_entries = _find_entries(before)
+            after_entries = _find_entries(after)
+            if before_entries is None or after_entries is None:
+                files.add(directory)
+                continue
             files.update(
                 posixpath.normpath(posixpath.join(directory, name))
-                for name in set(before) ^ set(after)
+                for name in set(before_entries) ^ set(after_entries)
             )
         if len(files) != 1:
             return f"fac: {len(files)} files modified"
@@ -286,3 +336,20 @@ class _Supervisor:
 
 def _get_digest(look: Entry | None) -> str:
     return _state.ABSENT if look is None else look.digest
+
+
+def _get_listed_entries(look: Listing | None) -> tuple[str, ...]:
+    return () if look is None else look.entries
+
+
+def _calc_digested(look: Listing | None) -> _Digested:
+    entries = _get_listed_entries(look)
+    return _Digested(_state.calc_entries_digest(entries), entries)
+
+
+def _find_entries(seen: _Seen) -> tuple[str, ...] | None:
+    """Return the entries of a directory as seen, or None where only their digest is known."""
+    if isinstance(seen, _Digested):
+        return seen.entries
+    assert isinstance(seen, tuple)
+    return seen

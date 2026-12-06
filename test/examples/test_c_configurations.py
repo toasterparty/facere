@@ -1,6 +1,7 @@
 """The c-configurations example, compiled with zig through uvx."""
 
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -40,4 +41,8 @@ def test_a_configurations_name_builds_its_program_and_a_pattern_builds_each(
     assert closing_line(root, "*.app") == (
         "Finished in <elapsed>. Executed 3 rules. 3 outputs up to date."
     )
-    assert sorted(path.name for path in (root / "build").glob("*/app*")) == ["app", "app"]
+    program_name = "app.exe" if sys.platform == "win32" else "app"
+    assert sorted(path.parent.name for path in (root / "build").glob(f"*/{program_name}")) == [
+        "debug",
+        "release",
+    ]

@@ -13,9 +13,12 @@ def _show(key: str) -> str:
 
 
 def _explain(
-    verdict: Verdict, moved: tuple[str, ...] = (), shadowed_by: str | None = None
+    verdict: Verdict,
+    moved: tuple[str, ...] = (),
+    shadowed_by: str | None = None,
+    changed_values: tuple[str, ...] | None = None,
 ) -> Explanation | None:
-    return explain(verdict, DECLARED, moved, shadowed_by, _show)
+    return explain(verdict, DECLARED, moved, shadowed_by, changed_values, _show)
 
 
 @pytest.mark.parametrize("reason", [Reason.CURRENT, Reason.INPUT_MISSING])
@@ -27,8 +30,14 @@ def test_always_names_no_change() -> None:
     assert _explain(Verdict(Reason.ALWAYS)) == Explanation(ReasonWord.ALWAYS, "")
 
 
-def test_a_changed_step_is_code_until_the_state_tells_code_from_values() -> None:
+def test_a_changed_step_whose_code_changed_is_code() -> None:
     assert _explain(Verdict(Reason.STEP_CHANGED)) == Explanation(ReasonWord.CODE, "")
+
+
+def test_a_changed_step_whose_code_held_names_each_changed_value() -> None:
+    explanation = _explain(Verdict(Reason.STEP_CHANGED), changed_values=("cflags", "env"))
+
+    assert explanation == Explanation(ReasonWord.VALUES, "cflags, env")
 
 
 def test_no_record_and_nothing_else_known_is_a_first_run() -> None:

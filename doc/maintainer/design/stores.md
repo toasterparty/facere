@@ -2,7 +2,7 @@
 
 A store is a user-defined value holding keyed virtual outputs, such as the rows of one file or the resources of an HTTP REST API. A rule writes and reads virtual outputs as it does files, and Facere tracks staleness per virtual output, so 1500 rows that go stale independently need not be 1500 files, and a page published to a CMS re-executes only when its own source changes.
 
-The filesystem is the store Facere has built in, its virtual outputs are paths, and a project with one file per output uses `fac.Input` and `fac.Output`, paying nothing for stores. Internally a file output is a virtual output of that built-in store, so staleness, the hash cache, and the damage checks are one code path.
+The filesystem is the store Facere has built in, its virtual outputs are paths, and a project with one file per output uses `fac.Input` and `fac.Output`, paying nothing for stores. Internally a file output and a virtual output are each a key with a digest, so the engine, a rule's record, and the damage checks treat them alike. They differ only in how Facere learns a digest: a recipe writes a file itself, so Facere hashes it through the hash cache, while Facere writes a virtual output itself, so it knows the value `fac.write` set, and otherwise what the store's `read` returns, vouched for by the store's stamp, which for a `FileStore` is its file's hash in the hash cache. A built-in store hashing files through its methods was rejected: Facere calls one store's methods one at a time, under one stamp for the whole store, while a no-op hashes files on several threads, each file vouched for by its own stat.
 
 ## Interface
 

@@ -18,7 +18,8 @@ Finished in 59ms. Executed 1 rule.
 | Word | The rule executes because |
 | --- | --- |
 | `first-run` | it has never succeeded, or Facere's state was deleted |
-| `code` | its recipe, or a value it takes, changed |
+| `code` | its recipe changed, or a module constant it reads, or the code of a store it writes to |
+| `values` | the argument of a parameter changed, as named, such as `values cflags`, or the variables `fac.env` sets (`env`), the epoch (`epoch`), or the Python minor version (`python`) |
 | `inputs` | an input it declares changed, as named. After `which changed while its recipe last executed`, that input changed while the rule last executed, so its result was never recorded |
 | `added-inputs` | a file its recipe reported reading changed, or a new file has the same name as one, which may shadow it on a search path |
 | `outputs` | one of its outputs changed since it last executed |
@@ -53,6 +54,84 @@ Recipes are ordinary Python running inside `fac`, so `print` and `breakpoint()` 
 | A rule fails on a fresh clone only | An input some other rule's recipe leaves behind undeclared, or a rule output read while `fac.py` loads |
 
 To execute one rule again, delete its output, or delete the output directory to execute them all. Facere keeps its state there, so losing it costs only rebuilds.
+
+## Script against Facere
+
+*(0.4)* A script, an editor, or a CI job can rely on these across releases, while the rest of what `fac` prints may change, the text of each message and `--list` and `--check` as text included:
+
+- The exit status, which `fac --help` lists. `--check` exits `0` though rules are stale, which its JSON reports.
+- The closing line's first word: `Finished`, `Failed`, `Stopped`, or `Interrupted`. Every invocation that parsed its arguments ends on one, `Failed` for each status from `1` to `4`.
+- Diagnostics, each `<location>: <severity>: <text>`, where the location is `path:line:column` or `fac` and the severity is `error`, `warning`, or `note`.
+- Each line `fac --inputs TARGET...` and `fac --outputs TARGET...` print: one absolute path, in target order, each once. They build nothing, so build first, as in `fac app && "$(fac --outputs app)"`.
+- The `fac: Entering directory` and `fac: Leaving directory` lines of `-C`, and watch mode's `fac: <file> modified`, `fac: N files modified`, and `fac: watching for changes` lines.
+- The keys of `fac --list --json` and `fac --check --json`, below.
+
+With `--json`, `--list` and `--check` print one object on one line. After adding `pages/contact.txt` to the site of [Getting started](./1-getting-started.md), the sitemap's page names change:
+
+```
+$ fac --check --json sitemap | python3 -m json.tool
+{
+    "root": "/tmp/my-site",
+    "out": "build",
+    "records": [
+        {
+            "id": "build/pages/sitemap.txt",
+            "name": "sitemap",
+            "kind": "rule",
+            "doc": null,
+            "default": false,
+            "location": {
+                "file": "fac.py",
+                "line": 65,
+                "column": 2
+            },
+            "inputs": [
+                {
+                    "kind": "input",
+                    "path": "tools/sitemap.py"
+                }
+            ],
+            "outputs": [
+                {
+                    "path": "build/pages/sitemap.txt"
+                }
+            ],
+            "stale": [
+                {
+                    "reason": "values",
+                    "detail": "page_names"
+                }
+            ],
+            "after": []
+        }
+    ]
+}
+```
+
+`root` is the root's absolute path, and every other path is relative to it, `out`, the output directory, included. `records` holds one record per rule, each `each=` row its own, and one per task, in the order the `fac.py` files define them: every one for `--list`, those the targets resolve to for `--list TARGET...`, and for `--check`, every rule a build of the targets reaches. Each record holds:
+
+| Key | Holds |
+| --- | --- |
+| `id` | The target that builds this record alone: a rule's first output, a task's name, or a virtual output such as `page[about]` |
+| `name` | Its name, as `--list` prints it |
+| `kind` | `rule` or `task` |
+| `doc` | Its function's docstring, or `null` |
+| `default` | Whether it is a default |
+| `location` | Where its `fac.py` declares it, as `{"file", "line", "column"}` |
+| `inputs` | Each input, shaped by its kind, below |
+| `outputs` | Each output, shaped by its kind, below |
+| `stale` | `--check` only: why a build would execute it, as `{"reason", "detail"}`, a word from the [`-v` table](#see-what-ran) and what changed. Empty where it is up to date |
+| `after` | `--check` only: the `id` of each stale rule upstream that may make it execute once that one does |
+
+| Input or output | Shape |
+| --- | --- |
+| A file input | `{"kind", "path"}`, the `kind` `input`, `order-only`, or `added`, for a file its recipe reported in its last execution |
+| A virtual input | `{"kind": "input", "store", "key"}`, `store` the store's name as messages show it and `key` the key's `repr` |
+| A [virtual source](./5-virtual-outputs.md#virtual-sources) | `{"kind": "input", "fingerprint", "key"}`, `fingerprint` the signature function's qualified name |
+| A file output | `{"path"}` |
+| A virtual output | `{"id", "store", "key"}` |
+
+Ignore keys, and `kind` and `reason` values, that you do not know: a release may add them, and a script that ignores them keeps working.
 
 ## See where the time goes
 

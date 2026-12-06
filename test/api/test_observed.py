@@ -5,7 +5,8 @@ from pathlib import Path
 import pytest
 
 from facere import _state
-from facere._observed import calc_watch_key
+from facere._cache import HashCache, fetch_file_stamp
+from facere._observed import MAX_RECORDED_ENTRIES, Observed, calc_watch_key
 from facere._state import ABSENT
 
 from ..helpers import Fac, edit, state_dir
@@ -36,9 +37,24 @@ def test_a_cycle_records_what_collection_loaded_read_and_listed_what_it_hashed_a
         "src/a.c",
         "src/b.c",
     ]
-    assert sorted(observation.dirs) == ["site", "src"]
+    assert sorted(observation.dirs) == [".", "site", "src"]
     assert observation.dirs["site"] == ("index.html",)
     assert observation.outputs == {"build/app"}
+
+
+@pytest.mark.project("kinds")
+def test_a_directory_of_more_entries_than_the_record_keeps_is_recorded_as_a_digest(
+    root: Path, fac: Fac
+) -> None:
+    for index in range(MAX_RECORDED_ENTRIES):
+        (root / "site" / f"{index}.html").write_text("")
+
+    assert fac("--watched", "app", "serve").status == 0
+
+    observation = _load(root, "app", "serve")
+    assert observation.dirs["src"] == ("a.c", "b.c")
+    site = observation.dirs["site"]
+    assert isinstance(site, str) and site.startswith("/")
 
 
 @pytest.mark.project("kinds")
@@ -103,13 +119,32 @@ def test_the_outputs_of_a_failed_rule_are_left_out(root: Path, fac: Fac) -> None
     assert observation.outputs == {"build/whole.txt"}
 
 
+def test_a_file_collection_read_that_changed_stays_changed_when_a_later_batch_finds_it_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    data = tmp_path / "data.txt"
+    data.write_text("one\n")
+    observed = Observed(["app"])
+    observed.reads["data.txt"] = fetch_file_stamp(str(data))
+    data.write_text("changed\n")
+    observed.add_session(HashCache({}), (), (), ())
+    changed = observed.files["data.txt"]
+    assert changed != ABSENT
+    data.unlink()
+
+    observed.add_session(HashCache({}), ("data.txt",), (), ())
+
+    assert observed.files == {"data.txt": changed}
+
+
 def test_a_saved_observation_loads_as_it_was_saved_under_its_targets_alone(
     tmp_path: Path,
 ) -> None:
     state = str(tmp_path / "state.db")
     observation = _state.Observation(
         {"fac.py": "Fabc", "gone.txt": ABSENT},
-        {"empty": (), "src": ("a.c", "b.c")},
+        {"empty": (), "include": "/digest", "src": ("a.c", "b.c")},
         frozenset({"build/app"}),
     )
 

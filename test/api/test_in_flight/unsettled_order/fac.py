@@ -26,4 +26,8 @@ def tidy_a(source: fac.Input = "a.txt", target: fac.Output = fac.out("a.out")):
 def tidy_b(source: fac.Input = "b.txt", target: fac.Output = fac.out("b.out")):
     fac.write_text(source, fac.read_text(source) + "!")
     fac.write_text(target, "b")
-    open(FIRST_DONE, "w").close()
+    # Moved into place so tidy_a never sees the file while this rule holds it open, which on
+    # Windows makes tidy_a's remove fail.
+    scratch = f"{FIRST_DONE}.scratch"
+    open(scratch, "w").close()
+    os.replace(scratch, FIRST_DONE)

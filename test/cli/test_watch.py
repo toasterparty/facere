@@ -11,7 +11,10 @@ from pathlib import Path
 
 import pytest
 
-from ..helpers import edit, is_running, mask_elapsed, run_in_new_console, wait_for
+from facere import _state
+from facere._observed import MAX_RECORDED_ENTRIES, calc_watch_key
+
+from ..helpers import edit, is_running, mask_elapsed, run_in_new_console, state_dir, wait_for
 
 WATCHING = "fac: watching for changes"
 _DEADLINE_S = 30
@@ -159,6 +162,73 @@ def test_a_new_file_in_a_directory_a_glob_listed_rebuilds(
         WATCHING,
     ]
     assert (root / "build" / "index.txt").read_text() == "a\nb\n"
+
+
+@pytest.mark.project("glob_at_root")
+def test_a_new_file_a_glob_at_the_root_lists_rebuilds(
+    root: Path, watch: Callable[..., _Watch]
+) -> None:
+    session = watch("index")
+    session.read_cycle()
+
+    (root / "b.txt").write_text("b\n")
+
+    assert session.read_cycle() == [
+        "fac: b.txt modified",
+        "Finished in <elapsed>. Executed 1 rule.",
+        WATCHING,
+    ]
+    assert (root / "build" / "index.txt").read_text() == "a\nb\n"
+
+
+@pytest.mark.project("copy")
+def test_a_new_top_level_directory_holding_a_fac_py_starts_a_cycle_that_loads_it(
+    root: Path, watch: Callable[..., _Watch]
+) -> None:
+    session = watch("copy")
+    session.read_cycle()
+
+    (root / "lib").mkdir()
+    (root / "lib" / "fac.py").write_text("def broken(:\n")
+
+    lines = session.read_cycle()
+    assert lines[0] == "fac: lib modified"
+    assert lines[1].startswith("lib/fac.py:1:")
+
+
+@pytest.mark.project("pages")
+def test_a_new_file_in_a_directory_of_more_entries_than_the_record_keeps_is_named(
+    root: Path, watch: Callable[..., _Watch]
+) -> None:
+    for index in range(MAX_RECORDED_ENTRIES):
+        (root / "pages" / f"{index}.txt").write_text("")
+    session = watch("index")
+    session.read_cycle()
+
+    (root / "pages" / "new.txt").write_text("new\n")
+
+    assert session.read_cycle() == [
+        "fac: pages/new.txt modified",
+        "Finished in <elapsed>. Executed 1 rule.",
+        WATCHING,
+    ]
+
+
+@pytest.mark.project("copy")
+def test_a_directory_recorded_as_a_digest_the_watch_never_saw_listed_as_recorded_is_named_itself(
+    root: Path, watch: Callable[..., _Watch]
+) -> None:
+    # As though a cycle had recorded the directory's digest and the directory changed before the watch listed it. A
+    # cycle that fails collection extends that record rather than replacing it.
+    state = str(state_dir(root / "build") / "state.db")
+    observation = _state.Observation({}, {"big": "/digest"}, frozenset())
+    _state.save_observation(state, calc_watch_key(["copy"]), "seeded", observation)
+    (root / "big").mkdir()
+    edit(root / "fac.py", "def copy(", "def copy(:")
+    session = watch("copy")
+    session.read_cycle()
+
+    assert session.read_cycle()[0] == "fac: big modified"
 
 
 @pytest.mark.project("pages")

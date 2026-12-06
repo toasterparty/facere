@@ -101,7 +101,7 @@ The decorators return the function unchanged, so a task may call another as plai
 Facere compares content, never timestamps. A rule executes when any of these changes:
 
 - the content of an input, which *(0.4)* outside Windows includes whether the file is executable, and for a link inside a directory input is its target's content
-- the files in a directory input, when one appears or disappears
+- the files in a directory input, hidden ones included, such as an editor's swap file or `.DS_Store`, when one appears or disappears. *(0.4)* Under `--watch`, a hidden file starts no cycle, though the next cycle executes the rule
 - *(0.4)* the paths a `fac.OrderOnly` parameter holds, though never their content
 - *(0.4)* the content of a file its recipe last reported through `fac.add_inputs`, wherever it lies, or a new file under the root, or a new output, with the name of one it reported, since a tool searching a path may find that first
 - its recipe's code, along with *(0.4)* that of the function a decorator wraps

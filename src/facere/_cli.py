@@ -116,7 +116,7 @@ def main(args: list[str]) -> int:
         "-v",
         "--verbose",
         action="store_true",
-        help="print each command, as one string, before it runs, and before each rule's commands, why it executes: first-run, code (its recipe or a value it takes), inputs, added-inputs (a file its recipe reported), outputs, or always, then what changed",
+        help="print each command, as one string, before it runs, and before each rule's commands, why it executes: first-run, code (its recipe or a module constant it reads), values (the parameters whose arguments changed, or env, epoch, or python), inputs, added-inputs (a file its recipe reported), outputs, or always, then what changed",
     )
     parser.add_argument(
         "--watch",
@@ -155,7 +155,7 @@ def main(args: list[str]) -> int:
     parser.add_argument(
         "--json",
         action="store_true",
-        help='with --list or --check, print one JSON object instead of text, holding "root", the root\'s absolute path, "out", the output directory relative to it, and "records", one per rule and task, which a caller may parse',
+        help='with --list or --check, print one JSON object instead of text, holding "root", the root\'s absolute path, "out", the output directory relative to it, and "records", one per rule and task, which a caller may parse, with the keys "Script against Facere" in the user docs\' Debugging page lists',
     )
     # A cycle of a watch, which records in the state what it observed, for the watch to poll.
     parser.add_argument("--watched", action="store_true", help=argparse.SUPPRESS)

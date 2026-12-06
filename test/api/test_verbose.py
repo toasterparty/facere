@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from facere import _fingerprint, _state
+
 from ..helpers import Fac, edit
 
 COMMAND = f"{shlex.quote(sys.executable)} -c pass"
@@ -75,6 +77,95 @@ def test_an_edited_recipe_is_code(root: Path, fac: Fac) -> None:
     ]
 
 
+VALUES_RULE = "fac: rule 'compile' (build/a.o) executes:"
+
+
+@pytest.mark.project("values")
+@pytest.mark.parametrize(
+    ("old", "new", "reason"),
+    [
+        ('CFLAGS = ["-O2"]', 'CFLAGS = ["-O3"]', "values cflags"),
+        ('SOURCE = "a.c"', 'SOURCE = "b.c"', "values source"),
+        ('MODE = "fast"', 'MODE = "small"', "code"),
+        ('fac.env(LEVEL="1")', 'fac.env(LEVEL="2")', "values env"),
+        ("fac.epoch(1)", "fac.epoch(2)", "values epoch"),
+    ],
+)
+def test_a_changed_value_is_named_and_a_changed_module_constant_the_recipe_reads_is_code(
+    root: Path, fac: Fac, old: str, new: str, reason: str
+) -> None:
+    fac()
+    edit(root / "fac.py", old, new)
+
+    result = fac("-v")
+
+    assert result.err.splitlines() == [
+        f"{VALUES_RULE} {reason}",
+        "Finished in <elapsed>. Executed 1 rule.",
+    ]
+
+
+@pytest.mark.project("values")
+def test_every_changed_value_is_named_in_parameter_order(root: Path, fac: Fac) -> None:
+    fac()
+    edit(root / "fac.py", 'DEFINES = ["-DA"]', 'DEFINES = ["-DB"]')
+    edit(root / "fac.py", 'CFLAGS = ["-O2"]', 'CFLAGS = ["-O3"]')
+    edit(root / "fac.py", 'SOURCE = "a.c"', 'SOURCE = "b.c"')
+    edit(root / "fac.py", "fac.epoch(1)", "fac.epoch(2)")
+
+    result = fac("-v")
+
+    assert result.err.splitlines()[0] == f"{VALUES_RULE} values source, cflags, defines, epoch"
+
+
+@pytest.mark.project("values")
+def test_a_changed_recipe_is_code_though_a_value_changed_too(root: Path, fac: Fac) -> None:
+    fac()
+    edit(root / "fac.py", 'CFLAGS = ["-O2"]', 'CFLAGS = ["-O3"]')
+    edit(root / "fac.py", "{fac.read_text(source)}", "{fac.read_text(source)}!")
+
+    result = fac("-v")
+
+    assert result.err.splitlines()[0] == f"{VALUES_RULE} code"
+
+
+@pytest.mark.project("values")
+def test_another_python_minor_version_is_named(fac: Fac, monkeypatch: pytest.MonkeyPatch) -> None:
+    fac()
+    monkeypatch.setattr(_fingerprint, "_PYTHON_VERSION", "3.99")
+
+    result = fac("-v")
+
+    assert result.err.splitlines()[0] == f"{VALUES_RULE} values python"
+
+
+@pytest.mark.project("values")
+def test_check_names_the_changed_value(root: Path, fac: Fac) -> None:
+    fac()
+    edit(root / "fac.py", 'CFLAGS = ["-O2"]', 'CFLAGS = ["-O3"]')
+
+    result = fac("--check")
+
+    assert result.out == "stale: rule 'compile' (build/a.o): values cflags\n"
+
+
+@pytest.mark.project("values")
+def test_a_build_without_v_reads_no_fingerprint_parts(
+    root: Path, fac: Fac, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fac()
+    edit(root / "fac.py", 'CFLAGS = ["-O2"]', 'CFLAGS = ["-O3"]')
+
+    def refuse(path: str) -> None:
+        raise AssertionError(f"read the fingerprint parts in {path}")
+
+    monkeypatch.setattr(_state, "load_parts", refuse)
+
+    result = fac()
+
+    assert result.status == 0, result.err
+
+
 @pytest.mark.project("reasons")
 def test_a_rule_marked_always_executes_for_that_reason_on_every_invocation(fac: Fac) -> None:
     fac("stamp")
@@ -142,7 +233,7 @@ def test_a_file_new_in_a_directory_output_during_the_build_that_dropped_the_reco
     result = fac("-v", "-j1")
 
     assert result.err.splitlines() == [
-        "fac: rule 'generate' (build/gen) executes: code",
+        "fac: rule 'generate' (build/gen) executes: values names",
         "fac: rule 'compile' (build/main.o) executes: added-inputs build/gen/config.h is new and may shadow an input its recipe found",
         "Finished in <elapsed>. Executed 2 rules.",
     ]

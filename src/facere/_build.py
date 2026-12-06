@@ -47,6 +47,7 @@ from facere._engine import (
     Trace,
     Verdict,
 )
+from facere._fingerprint import find_changed_values
 from facere._hash import iter_strings
 from facere._lock import OutputLock
 from facere._observed import Observed
@@ -341,6 +342,10 @@ class _Builder:
             if not definition.is_task
         }
         state = _state.load(self.state_path)
+        # Read only to name why a rule executes.
+        self.recorded_parts = (
+            _state.load_parts(self.state_path) if context.is_verbose or is_dry else {}
+        )
         self.output_keys = frozenset(project.producers_by_key)
         # A FileStore's path is an output of the rules writing to it, to the undeclared-path check.
         self.store_paths = {store: path for path, store in project.file_stores.items()}
@@ -552,7 +557,8 @@ class _Builder:
                 return flushed.failures
             with self._state_lock, contextlib.suppress(OSError):
                 for key, record in saved:
-                    _state.save(self.state_path, key, record, self.cache.take_changes())
+                    parts = self._calc_parts(key)
+                    _state.save(self.state_path, key, record, parts, self.cache.take_changes())
                 failed_stores = [failure.store.id for failure in flushed.failures]
                 _state.remove_stores(self.state_path, failed_stores)
                 _state.save_stores(self.state_path, flushed.stores)
@@ -735,6 +741,7 @@ class _Builder:
                     self._notify()
                     return None
                 start = None
+                unsaved = None
                 if type(event) is Run and self.is_dry:
                     # The engine keeps the verdict, and skips every rule downstream.
                     engine.finish(event.step, Status.FAILED)
@@ -744,6 +751,8 @@ class _Builder:
                     if is_main:
                         return event
                     start = self._start(event)
+                elif type(event) is Built:
+                    unsaved = self._answer_built(event.step, event.trace)
                 elif type(event) is NeedDigests and not self.project.sources.keys().isdisjoint(
                     event.keys
                 ):
@@ -759,7 +768,11 @@ class _Builder:
                 if type(event) is NeedDigests:
                     self._observe(event.keys)
                 elif type(event) is Built:
-                    self._record(event.step, event.trace)
+                    if unsaved is not None:
+                        self._record(*unsaved)
+                    # Counted after the save, if any, since a rule whose save fails counts as failed instead.
+                    with self._mutex:
+                        self.invocation.summary.rules_run += 1
                 else:
                     assert type(event) is Failed
                     self._answer_failed(event)
@@ -825,13 +838,20 @@ class _Builder:
 
     def _explain(self, step: int, verdict: Verdict) -> Explanation | None:
         """Return why the rule at `step`, whose check gave `verdict`, executes. Call it with the mutex held, before the rule's Built can change what it reads."""
-        key = _state.calc_key(self.project.definitions[step].keys)
+        rule = self.project.definitions[step]
+        key = _state.calc_key(rule.keys)
         unrecorded = self.moved.get(key, _NOTHING_UNRECORDED)
+        changed_values = None
+        if verdict.reason is Reason.STEP_CHANGED:
+            changed_values = find_changed_values(
+                self.recorded_parts.get(key), self.project.fingerprints[rule]
+            )
         return explain(
             verdict,
             self.project.graph.steps[step].inputs,
             unrecorded.moved,
             unrecorded.shadowed_by,
+            changed_values,
             self.project.show,
         )
 
@@ -995,38 +1015,49 @@ class _Builder:
                 self._snapshot = Snapshot(self.cache, self.context.out_dir)
             return self._snapshot
 
-    def _record(self, step: int, trace: Trace | None) -> None:
-        """Save the `trace` of the rule at `step`, which executed and wrote every output, or where it must stay stale, why: the inputs that moved, and the new file that may shadow one it read."""
+    def _answer_built(
+        self, step: int, trace: Trace | None
+    ) -> tuple[tuple[str, ...], _state.Record | _state.Unrecorded] | None:
+        """Count the rule at `step`, which executed and wrote every output, as succeeded, keeping its `trace` as its record, or where it must stay stale, why: the inputs that moved, and the new file that may shadow one it read. Hold its values for a flush. Return, by the rule's key, what `_record` must save, or None where its record waits for its values to reach their stores.
+
+        Call it with the mutex held, in the hold that polled the Built: the engine has already freed the rules after it, and a flush that one of them starts must find its values held.
+        """
         rule = self.project.definitions[step]
         key = _state.calc_key(rule.keys)
-        with self._mutex:
-            finished = self.finishing.pop(step)
-            recipe, moved, shadow_mark = finished.recipe, finished.moved, finished.shadow_mark
-            self.succeeded.add(step)
-            self.invocation.summary.rules_run += 1
-            # A file found new while the recipe executed may shadow one it read, and its tool may have searched before or after.
-            shadowed_by = _find_named(self.shadows[shadow_mark:], recipe.reported_names)
-            record = None
-            unrecorded = _state.Unrecorded(moved, shadowed_by)
-            if trace is not None and shadowed_by is None:
-                record = self.records[key] = _state.Record(
-                    trace, tuple(sorted(recipe.reported_names))
-                )
-                self.moved.pop(key, None)
-            else:
-                self._leave_unrecorded(step, rule, key, unrecorded)
-            if rule.virtual_outputs:
-                # Its record waits for its values to reach their stores.
-                self.stores.hold(step, rule.virtual_outputs, key, record)
-            self._notify()
-        if record is not None and rule.virtual_outputs:
-            return
+        finished = self.finishing.pop(step)
+        recipe, moved, shadow_mark = finished.recipe, finished.moved, finished.shadow_mark
+        self.succeeded.add(step)
+        # A file found new while the recipe executed may shadow one it read, and its tool may have searched before or after.
+        shadowed_by = _find_named(self.shadows[shadow_mark:], recipe.reported_names)
+        record = None
+        unrecorded = _state.Unrecorded(moved, shadowed_by)
+        if trace is not None and shadowed_by is None:
+            record = self.records[key] = _state.Record(trace, tuple(sorted(recipe.reported_names)))
+            self.moved.pop(key, None)
+        else:
+            self._leave_unrecorded(step, rule, key, unrecorded)
+        if rule.virtual_outputs:
+            self.stores.hold(step, rule.virtual_outputs, key, record)
+        self._notify()
+        if record is None:
+            return key, unrecorded
+        if rule.virtual_outputs:
+            return None
+        return key, record
+
+    def _record(self, key: tuple[str, ...], saved: _state.Record | _state.Unrecorded) -> None:
+        """Save, under the rule key `key`, the record of a rule that executed, or why it stays stale."""
         with self._state_lock:
             changes = self.cache.take_changes()
-            if record is not None:
-                _state.save(self.state_path, key, record, changes)
+            if isinstance(saved, _state.Record):
+                _state.save(self.state_path, key, saved, self._calc_parts(key), changes)
             else:
-                _state.save_moved(self.state_path, key, unrecorded, changes)
+                _state.save_moved(self.state_path, key, saved, changes)
+
+    def _calc_parts(self, key: tuple[str, ...]) -> tuple[tuple[str, str], ...]:
+        """Return the parts of the fingerprint of the rule outputting `key`, as its record keeps them."""
+        rule = self.project.definitions[self.steps_by_key[key]]
+        return self.project.fingerprints[rule].to_parts()
 
     def _leave_unrecorded(
         self, step: int, rule: Definition, key: tuple[str, ...], unrecorded: _state.Unrecorded
@@ -1302,9 +1333,6 @@ class _Builder:
             return now_s < kill_at_s + _INTERRUPT_GRACE_S
 
         if self.context.observed is not None:
-            missing = [path for path in task.inputs if self.cache.fetch(path) is None]
-            with self._mutex:
-                self.absent.update(missing)
             # A task may never end, so the watch learns now what to wait on.
             self.commit()
         with self._mutex:
