@@ -23,7 +23,9 @@ Dependencies in `pyproject.toml` stay unpinned, since the lockfile holds the ver
 | ------- | ------- |
 | `uv add --raw --dev <pkg>` | Add a development-only dependency |
 | `uv remove --dev <pkg>` | Remove a development-only dependency |
-| `uv lock --upgrade` | Upgrade all locked versions (also the `upgrade` task) |
+| `fac upgrade` | Upgrade all locked versions and the GitHub Actions pins in `.github/` |
+
+`fac upgrade` is the only way versions move, so no bot opens upgrade pull requests. It takes each newest release at once, with no waiting period, so fixes arrive the day they ship.
 
 ## Python version
 
