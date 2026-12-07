@@ -38,7 +38,7 @@ def test_rule_command_gets_a_terminal_as_stderr_alone_sized_as_facere_and_unable
 def test_live_rule_command_shares_facere_standard_streams(root: Path) -> None:
     facts, _ = _probe(root, "live_command", "live.txt")
 
-    assert facts == [True, True, True, False, (COLUMNS, ROWS), True]
+    assert facts == [True, True, True, True, (COLUMNS, ROWS), True]
 
 
 @_POSIX_ONLY
@@ -58,7 +58,7 @@ def test_live_rule_command_shows_between_what_its_recipe_printed_before_and_afte
 def test_task_command_shares_facere_standard_streams(root: Path) -> None:
     facts, _ = _probe(root, "task_command", "task.txt")
 
-    assert facts == [True, True, True, False, (COLUMNS, ROWS), True]
+    assert facts == [True, True, True, True, (COLUMNS, ROWS), True]
 
 
 @_POSIX_ONLY

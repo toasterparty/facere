@@ -10,7 +10,7 @@ COLUMNS = 40
 
 
 def start_on_terminal(root: Path, *args: str) -> tuple[subprocess.Popen[bytes], int]:
-    """Start Facere in `root` with the terminal as its standard streams, and return it with the terminal's other end, to read what it shows."""
+    """Start Facere in `root` with the terminal as its standard streams and controlling terminal, and return it with the terminal's other end, to read what it shows."""
     assert sys.platform != "win32"
     import fcntl
     import pty
@@ -26,6 +26,8 @@ def start_on_terminal(root: Path, *args: str) -> tuple[subprocess.Popen[bytes], 
         stdout=slave,
         stderr=slave,
         env={**os.environ, "TERM": "xterm"},
+        # Replaces whatever controlling terminal pytest has, if any.
+        preexec_fn=lambda: os.login_tty(0),
     )
     os.close(slave)
     return process, master
