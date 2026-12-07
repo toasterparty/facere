@@ -339,6 +339,19 @@ def test_a_file_store_keeps_the_rows_no_rule_declares_after_those_that_one_does(
     assert table.read_text() == "a=ALPHA\nb=beta\nz=zeta\n"
 
 
+@pytest.mark.project("two_stores")
+def test_the_rows_of_one_rule_execute_again_only_where_the_store_they_write_to_changed(
+    root: Path, fac: Fac
+) -> None:
+    fac()
+    edit(root / "fac.py", "{text.upper()}", "{text.upper()!s}")
+
+    result = fac()
+
+    assert result.err == "Finished in <elapsed>. Executed 2 rules. 1 output up to date.\n"
+    assert (root / "build" / "shouting.txt").read_text() == "b=BETA\nc=GAMMA\n"
+
+
 @pytest.mark.project("table")
 def test_a_recipe_opening_a_file_store_it_writes_nothing_to_fails(fac: Fac) -> None:
     fac()

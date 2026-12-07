@@ -1,5 +1,6 @@
 """Scopes as values: fac.scope and fac.Scope, scope.out and scope.scope placing outputs, and each= on tasks."""
 
+import copy
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,17 @@ def test_a_scope_is_a_value_equal_by_its_name_directory_and_defaults() -> None:
     assert release.out_dir == "server/release"
     assert not release.is_default
     assert repr(release) == "fac.scope('server.release')"
+
+
+def test_a_scope_is_immutable_and_copies_as_an_equal_value() -> None:
+    release = fac.scope("server").scope("release")
+
+    with pytest.raises(AttributeError):
+        release.out_dir = "elsewhere"
+    with pytest.raises(AttributeError):
+        del release.parts
+    assert copy.deepcopy(release) == release
+    assert release.out_dir == "server/release"
 
 
 def test_a_scopes_directory_nests_under_the_outer_ones_and_out_none_keeps_it() -> None:

@@ -6,8 +6,7 @@ import os
 import sys
 import types
 from collections.abc import Callable
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, NamedTuple, TypeVar
 
 from facere._context import Location
 
@@ -23,14 +22,12 @@ else:
         return method
 
 
-@dataclass(frozen=True, slots=True)
-class Note:
+class Note(NamedTuple):
     location: Location | None
     text: str
 
 
-@dataclass(frozen=True, slots=True)
-class Diagnostic:
+class Diagnostic(NamedTuple):
     location: Location | None
     message: str
     notes: tuple[Note, ...] = ()

@@ -78,7 +78,7 @@ ignore = ["E501"]
 "doc/examples/**" = ["ANN"]
 
 [tool.ty.src]
-include = ["fac.py", "release.py", "src", "test", "doc/examples", "tools/noop-benchmark.py"]
+include = ["fac.py", "release.py", "src", "test", "doc/examples", "tools/benchmark.py", "tools/benchmark_projects.py"]
 exclude = [
     "doc/examples/c-server-client",
     "doc/examples/python-app",

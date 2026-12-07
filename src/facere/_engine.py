@@ -177,16 +177,21 @@ class Graph:
                     duplicates.setdefault(key, [first]).append(index)
         self.producers: Mapping[Key, int] = producers
         self.duplicates: Mapping[Key, Sequence[int]] = duplicates
+        # List comprehensions, since a generator expression per step costs 10000 steps milliseconds.
         edges = tuple(
-            tuple(
-                (key, producers[key])
-                for key in (*step.inputs, *step.order_only)
-                if key in producers
-            )
-            for step in self.steps
+            [
+                tuple(
+                    [
+                        (key, producers[key])
+                        for key in (*step.inputs, *step.order_only)
+                        if key in producers
+                    ]
+                )
+                for step in self.steps
+            ]
         )
         self.upstream = tuple(
-            tuple(dict.fromkeys(producer for _, producer in step_edges)) for step_edges in edges
+            [tuple(dict.fromkeys([producer for _, producer in step_edges])) for step_edges in edges]
         )
         self.cycle = _find_cycle(edges)
 
@@ -197,7 +202,8 @@ def _find_cycle(
     """Return one dependency cycle as Graph.cycle holds it, given per step in `edges` each key that orders it, paired with the step that outputs that key."""
     done: set[int] = set()
     for start in range(len(edges)):
-        if start in done:
+        # A step ordered after none lies on no cycle.
+        if start in done or not edges[start]:
             continue
         path = [start]
         keys: list[Key] = []
@@ -236,7 +242,7 @@ def _decide_by_inputs(
         return Verdict(Reason.NO_TRACE)
     if trace.digest != step.digest:
         return Verdict(Reason.STEP_CHANGED)
-    if trace.inputs != tuple((key, digests[key]) for key in inputs):
+    if trace.inputs != tuple([(key, digests[key]) for key in inputs]):
         recorded = dict(trace.inputs)
         for key in inputs:
             if recorded.get(key) != digests[key]:
@@ -273,9 +279,12 @@ def _decide_from(
             return Verdict(Reason.INPUT_CHANGED, key), None
         left.append(pair)
     unknown = [key for key, _ in left]
-    unknown.extend(key for key in step.outputs if key not in digests)
+    unknown += [key for key in step.outputs if key not in digests]
     if unknown:
         return unknown, tuple(left)
+    # The usual case, in one comparison: every output as the trace recorded it, in order.
+    if trace.outputs == tuple([(key, digests[key]) for key in step.outputs]):
+        return Verdict(Reason.CURRENT), None
     recorded = dict(trace.outputs)
     for key in step.outputs:
         if digests[key] != recorded.get(key):
@@ -398,7 +407,7 @@ class Engine:
             if self._events:
                 return self._events.popleft()
             if not self._has_stopped:
-                run = self._take_stale()
+                run = self._take_stale() if self._stale else None
                 if run is not None:
                     return run
                 if self._ready:

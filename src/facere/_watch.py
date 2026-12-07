@@ -9,13 +9,13 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterable
-from dataclasses import dataclass, field
 
 from facere import _state
 from facere._cache import Entry, Listing, poll_directory, poll_file
 from facere._context import FAC_PY_NAME
-from facere._diagnostics import format_path
+from facere._diagnostics import format_path, override
 from facere._filesystem import FileSystems
+from facere._frozen import Frozen
 from facere._signals import Signals, send_interrupt, send_stop, watch_signals
 from facere._summary import Outcome, Summary, format_summary
 
@@ -29,12 +29,26 @@ _QUIET_S = 0.1
 _INTERRUPT_WAIT_S = 2.0
 
 
-@dataclass(frozen=True, slots=True)
-class _Digested:
+class _Digested(Frozen):
     """A directory the record keeps as calc_entries_digest of its entries, compared by that digest alone. `entries` are those a listing with that digest gave, or None where this process saw none."""
 
+    __slots__ = ("digest", "entries")
     digest: str
-    entries: tuple[str, ...] | None = field(compare=False)
+    entries: tuple[str, ...] | None
+
+    def __init__(self, digest: str, entries: tuple[str, ...] | None) -> None:
+        object.__setattr__(self, "digest", digest)
+        object.__setattr__(self, "entries", entries)
+
+    @override
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not _Digested:
+            return NotImplemented
+        return self.digest == other.digest
+
+    @override
+    def __hash__(self) -> int:
+        return hash(self.digest)
 
 
 _Seen = str | tuple[str, ...] | _Digested

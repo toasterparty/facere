@@ -11,11 +11,11 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from collections.abc import Set as AbstractSet
-from typing import Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from facere import _state
 from facere._audit import ensure_audit_hook
-from facere._cache import HashCache, Hashed, Look, Snapshot, iter_listed_files
+from facere._cache import HashCache, Hashed, Look, Snapshot
 from facere._collect import Project
 from facere._command import format_command_failure
 from facere._context import (
@@ -49,6 +49,7 @@ from facere._engine import (
 )
 from facere._fingerprint import find_changed_values
 from facere._hash import iter_strings
+from facere._load import ensure_listings
 from facere._lock import OutputLock
 from facere._observed import Observed
 from facere._output import Chunk, Output
@@ -58,6 +59,9 @@ from facere._signals import Signals
 from facere._stores import Signatures, StoreBatch, StoreError
 from facere._summary import Summary
 from facere._targets import Target, plan, resolve, resolve_all, take_batch, validate_task_args
+
+if TYPE_CHECKING:
+    from facere._timings import Timings
 
 # How long an interrupt waits for the recipes whose commands it killed, before the invocation ends without them.
 _INTERRUPT_GRACE_S = 1.0
@@ -168,14 +172,17 @@ def build(invocation: Invocation, project: Project, targets: list[str]) -> None:
     ensure_audit_hook()
     while True:
         rules, task, pending = take_batch(project, context.root, pending)
-        builder = _Builder(invocation, project)
-        can_continue = builder.build(rules, task, pending)
+        with context.timing("decide"):
+            with context.timing("records"):
+                builder = _Builder(invocation, project)
+            can_continue = builder.build(rules, task, pending)
         if not (pending and can_continue):
             break
         invocation.take_lock_cb()
         project = invocation.collect_cb()
     if can_continue and not invocation.summary.failed and invocation.lock.is_held:
-        builder.validate_built_intact()
+        with context.timing("damage"):
+            builder.validate_built_intact()
 
 
 class Checked(NamedTuple):
@@ -189,7 +196,11 @@ class Checked(NamedTuple):
 def check(invocation: Invocation, project: Project, targets: list[str]) -> Checked:
     """Decide which rules a build of `targets` would execute and why, executing no recipe, and saving nothing of the state but the hash cache. A task among them reaches the rules it inputs. A rule whose input is missing is printed and counted as failed, as a build does. Raises FacereError where a target is in error."""
     definitions = resolve_all(project, invocation.context.root, targets)
-    checked = _Builder(invocation, project, is_dry=True).check(definitions)
+    context = invocation.context
+    with context.timing("decide"):
+        with context.timing("records"):
+            builder = _Builder(invocation, project, is_dry=True)
+        checked = builder.check(definitions)
     invocation.summary.stale = len(checked.stale)
     return checked
 
@@ -240,7 +251,7 @@ def _find_new_shadowed(
     """Return, by the key of each of `records` that names a file name a file new since the last invocation has, or an output no rule declared then, that new path, whether or not this invocation's targets reach its rule, with the tree's listing where it differs from `saved_listing`, else None."""
     if not _state.has_added_names(records):
         return {}, None
-    listing = frozenset(iter_listed_files(context.out_dir))
+    listing = frozenset(ensure_listings(context).iter_files(context.out_dir))
     if listing == saved_listing and not new_outputs:
         return {}, None
     shadowed = _find_shadowed(records, (listing - saved_listing) | new_outputs)
@@ -341,11 +352,12 @@ class _Builder:
             for definition, step in self.steps.items()
             if not definition.is_task
         }
-        state = _state.load(self.state_path)
-        # Read only to name why a rule executes.
-        self.recorded_parts = (
-            _state.load_parts(self.state_path) if context.is_verbose or is_dry else {}
-        )
+        with context.timing("state"):
+            state = _state.load(self.state_path)
+            # Read only to name why a rule executes.
+            self.recorded_parts = (
+                _state.load_parts(self.state_path) if context.is_verbose or is_dry else {}
+            )
         self.output_keys = frozenset(project.producers_by_key)
         # A FileStore's path is an output of the rules writing to it, to the undeclared-path check.
         self.store_paths = {store: path for path, store in project.file_stores.items()}
@@ -376,7 +388,7 @@ class _Builder:
         for key, new_path in shadowed.items():
             del records[key]
             self.moved[key] = _state.Unrecorded((), new_path)
-        self.cache = HashCache(state.hashes)
+        self.cache = HashCache(state.hashes, context.file_systems)
         self.stores = StoreBatch(
             project.stores, project.virtuals, state.stores, self.cache, self._note_calling
         )
@@ -440,7 +452,9 @@ class _Builder:
                 self._observe_sources([*steps, *upstream], task)
             self._build_steps([*steps, *upstream])
             # Outside `finally`, since an interrupt flushes nothing, leaving the rules whose values it drops unrecorded.
-            for failure in self._flush():
+            with self.context.timing("commit"):
+                failures = self._flush()
+            for failure in failures:
                 self._report(failure)
             if task is not None and self._can_execute(upstream):
                 self._take_listing()
@@ -455,6 +469,7 @@ class _Builder:
             self.unsettled.clear()
             self.ended.clear()
             self.commit()
+            self._end_timings()
         return self._can_go_on()
 
     def check(self, definitions: list[Definition]) -> Checked:
@@ -471,6 +486,7 @@ class _Builder:
             raise
         finally:
             self.commit()
+            self._end_timings()
         return self._find_checked(steps)
 
     def _find_checked(self, steps: list[int]) -> Checked:
@@ -498,11 +514,11 @@ class _Builder:
         return Checked([rules[step] for step in reached], stale, after)
 
     def commit(self) -> None:
-        """Save what the batch learned beyond its records, while the invocation holds the lock: the tree as its rules left it, so a file their recipes wrote never counts as new while one its task wrote does, the hash cache, less the entries no rule reached where the batch reached every rule, and the outputs declared. Losing any of them costs only rebuilds and reads. A check saves the hash cache alone, keeping every entry, since it saw only what deciding read, and saving none of a file it found new, which only the build that drops the records it shadows may."""
+        """Save what the batch learned beyond its records, while the invocation holds the lock: the tree as its rules left it, so a file their recipes wrote never counts as new while one its task wrote does, the hash cache, less the entries no rule reached where the batch reached every rule, the directory listings, and the outputs declared. Losing any of them costs only rebuilds and reads. A check saves the caches alone, keeping every hash cache entry, since it saw only what deciding read, and saving none of a file it found new, which only the build that drops the records it shadows may. Either then folds the state's log."""
         if not self.invocation.lock.is_held:
             return
         observed = self.context.observed
-        with self._state_lock, contextlib.suppress(OSError):
+        with self.context.timing("commit"), self._state_lock, contextlib.suppress(OSError):
             if self.is_dry:
                 changes = self.cache.take_changes(is_final=True)
                 saved = {
@@ -511,12 +527,15 @@ class _Builder:
                     if path not in self.found_new
                 }
                 _state.save_hashes(self.state_path, changes._replace(saved=saved))
+                self._save_directories()
+                _state.fold(self.state_path)
                 return
             if observed is not None:
                 self._add_observed(observed)
             self._take_listing()
             if self.listing is not None:
                 _state.save_listing(self.state_path, self.listing)
+            self._save_directories()
             if self._has_reached_every_rule():
                 self.cache.drop_unseen()
             _state.save_hashes(self.state_path, self.cache.take_changes(is_final=True))
@@ -525,11 +544,23 @@ class _Builder:
                 self.saved_declared = self.output_keys
             if observed is not None:
                 observed.save(self.state_path)
+            _state.fold(self.state_path)
+
+    def _end_timings(self) -> None:
+        """Count what the batch's hash cache did, and extend the critical path through what the batch executed, where --timings asks."""
+        timings = self.context.timings
+        if timings is None:
+            return
+        timings.add_hash_counts(*self.cache.get_counts())
+        timings.end_batch(self.project.graph.upstream)
+
+    def _save_directories(self) -> None:
+        _state.save_directories(self.state_path, ensure_listings(self.context).take_changes())
 
     def _take_listing(self) -> None:
         """List the tree once, the first time after the batch's rules are done, where a rule executed and a record names a file a new one could shadow. The batch's task runs after it, so a file the task adds counts as new to the batch after it and to later invocations."""
         if self.listing is None and self.has_executed and _state.has_added_names(self.records):
-            self.listing = frozenset(iter_listed_files(self.context.out_dir))
+            self.listing = frozenset(ensure_listings(self.context).iter_files(self.context.out_dir))
 
     def _note_calling(self, is_calling: bool) -> None:
         """Exempt the calling thread's recipe, if any, from the undeclared-path check while it calls a store's method."""
@@ -556,9 +587,9 @@ class _Builder:
             if not self.invocation.lock.is_held:
                 return flushed.failures
             with self._state_lock, contextlib.suppress(OSError):
-                for key, record in saved:
-                    parts = self._calc_parts(key)
-                    _state.save(self.state_path, key, record, parts, self.cache.take_changes())
+                if saved:
+                    records = [(key, record, self._calc_parts(key)) for key, record in saved]
+                    _state.save(self.state_path, records, self.cache.take_changes())
                 failed_stores = [failure.store.id for failure in flushed.failures]
                 _state.remove_stores(self.state_path, failed_stores)
                 _state.save_stores(self.state_path, flushed.stores)
@@ -695,8 +726,9 @@ class _Builder:
         try:
             first = self._work(None, is_main=True)
             if first is not None:
-                self._add_worker(first)
-                self.crew.wait(self._on_wake)
+                with self.context.timing("execute"):
+                    self._add_worker(first)
+                    self.crew.wait(self._on_wake)
             if self._crash is not None:
                 raise self._crash
         finally:
@@ -730,6 +762,8 @@ class _Builder:
         """
         signals = self.invocation.signals
         engine = self.engine
+        # Only the main thread's hashing is a phase of its own, since a worker's runs beside recipes.
+        timings = self.context.timings if is_main else None
         while True:
             with self._mutex:
                 # Read here too, since the main thread reads it only each time its wait wakes.
@@ -766,7 +800,7 @@ class _Builder:
                 continue
             try:
                 if type(event) is NeedDigests:
-                    self._observe(event.keys)
+                    self._observe(event.keys, timings)
                 elif type(event) is Built:
                     if unsaved is not None:
                         self._record(*unsaved)
@@ -874,8 +908,12 @@ class _Builder:
             self._notify()
         self._fail(failure)
 
-    def _observe(self, keys: Iterable[str]) -> None:
-        """Tell the engine the hash of what is at each path of `keys`: of an output read afresh, of a FileStore's file once the values written to it are flushed, and of any other path as the session first saw it, and the digest of each virtual output and virtual source among them. Each output and virtual output among them whose rule awaits its Built counts as built by this invocation. Raises StoreError."""
+    def _observe(self, keys: Iterable[str], timings: "Timings | None" = None) -> None:
+        """Tell the engine the hash of what is at each path of `keys`: of an output read afresh, of a FileStore's file once the values written to it are flushed, and of any other path as the session first saw it, and the digest of each virtual output and virtual source among them. Each output and virtual output among them whose rule awaits its Built counts as built by this invocation. Raises StoreError.
+
+        Where `timings` is given, the call is on the main thread, and what it spends hashing counts as the `hash` phase.
+        """
+        start_s = 0.0 if timings is None else time.perf_counter()
         new_files: list[str] = []
         producers = self.producers
         fetch = self.cache.fetch
@@ -883,8 +921,16 @@ class _Builder:
         virtuals = self.project.virtuals
         sources = self.project.sources
         keys = tuple(keys)
-        paths = [key for key in keys if key not in virtuals and key not in sources]
-        self._flush_file_stores(paths)
+        virtual_keys = [key for key in keys if key in virtuals]
+        source_keys = [key for key in keys if key in sources] if sources else []
+        paths = keys
+        if len(virtual_keys) + len(source_keys) == len(keys):
+            # Each rule of a store's no-op asks for one virtual output alone, so this is its hot path.
+            paths = ()
+        elif virtual_keys or source_keys:
+            paths = tuple(key for key in keys if key not in virtuals and key not in sources)
+        if paths:
+            self._flush_file_stores(paths)
         digests: dict[str, str | None] = {}
         for path in paths:
             if path not in producers:
@@ -895,12 +941,17 @@ class _Builder:
                     built.append((path, hashed))
             digests[path] = None if hashed is None else hashed.digest
         absent = [path for path, digest in digests.items() if digest is None]
-        virtual_digests, finishing = self._observe_virtual([key for key in keys if key in virtuals])
-        digests.update(virtual_digests)
-        signatures = self.invocation.signatures
-        digests.update(
-            (key, signatures.fetch_digest(key, sources[key])) for key in keys if key in sources
-        )
+        # Most calls name no virtual key, and asking the stores would take two locks for nothing.
+        virtual_digests: dict[str, str | None] = {}
+        finishing: set[str] = set()
+        if virtual_keys:
+            virtual_digests, finishing = self._observe_virtual(virtual_keys)
+            digests.update(virtual_digests)
+        if source_keys:
+            signatures = self.invocation.signatures
+            digests.update((key, signatures.fetch_digest(key, sources[key])) for key in source_keys)
+        if timings is not None:
+            timings.add("hash", time.perf_counter() - start_s)
         shadowed: dict[tuple[str, ...], str] = {}
         with self._mutex:
             if self.context.observed is not None:
@@ -1012,7 +1063,9 @@ class _Builder:
         """Return the snapshot, taken before the session's first recipe starts, since every worker asks for it first."""
         with self._snapshot_lock:
             if self._snapshot is None:
-                self._snapshot = Snapshot(self.cache, self.context.out_dir)
+                out_dir = self.context.out_dir
+                files = ensure_listings(self.context).iter_files(out_dir)
+                self._snapshot = Snapshot(self.cache, out_dir, files)
             return self._snapshot
 
     def _answer_built(
@@ -1050,7 +1103,7 @@ class _Builder:
         with self._state_lock:
             changes = self.cache.take_changes()
             if isinstance(saved, _state.Record):
-                _state.save(self.state_path, key, saved, self._calc_parts(key), changes)
+                _state.save(self.state_path, [(key, saved, self._calc_parts(key))], changes)
             else:
                 _state.save_moved(self.state_path, key, saved, changes)
 
@@ -1271,8 +1324,14 @@ class _Builder:
         recipe = self._build_recipe(definition)
         if reason_line is not None:
             recipe.output.append((True, f"{reason_line}\n"))
+        timings = self.context.timings
+        timing = (
+            contextlib.nullcontext()
+            if timings is None
+            else timings.executing(definition, self.steps[definition])
+        )
         try:
-            with self.context.executing(recipe):
+            with timing, self.context.executing(recipe):
                 definition.fn(*args, **kwargs)
         except BaseException as error:  # noqa: BLE001 - whatever a recipe raises fails it
             is_ended = self.context.commands.is_ended(definition.is_task)
@@ -1339,8 +1398,9 @@ class _Builder:
             self.running[step] = task
         self.context.give_lock_cb = request_give
         try:
-            self.crew.try_add(lambda: self._guard(work))
-            has_ended = self.crew.wait(on_wake)
+            with self.context.timing("execute"):
+                self.crew.try_add(lambda: self._guard(work))
+                has_ended = self.crew.wait(on_wake)
         finally:
             self.context.give_lock_cb = None
         with self._mutex:

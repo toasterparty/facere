@@ -138,6 +138,12 @@ def note_listed(observed: Observed, context: Context, path: str) -> None:
     observed.dirs[relative] = calc_entries(names)
 
 
+def note_walked(observed: Observed, relative: str, names: Iterable[str]) -> None:
+    """Keep calc_entries of `names`, the entries of the directory `relative`, the project's own, as the walk for fac.py files listed it, unless an earlier listing was kept. What the walk used, rather than a listing now, so an entry added since starts a cycle."""
+    if relative not in observed.dirs:
+        observed.dirs[relative] = calc_entries(names)
+
+
 def _find_project_path(context: Context, path: str) -> str | None:
     """Return the absolute `path` as normalize returns it, the root itself included, where it is the project's own."""
     if path == context.root:

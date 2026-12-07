@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import ast
 import bisect
+import contextlib
+import gc
 import os
 import posixpath
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Generator
 from typing import NamedTuple
 
 from facere._context import (
@@ -26,20 +27,38 @@ from facere._define import Definition, define_all, diagnose
 from facere._diagnostics import Diagnostic, FacereError, Note
 from facere._engine import Graph, Step
 from facere._fingerprint import Fingerprint, hash_fingerprints, hash_store_codes
+from facere._frozen import Frozen
 from facere._hash import UnhashableValueError, calc_value_digest
-from facere._load import Loader, validate_imports
+from facere._load import Loaded, Loader, validate_imports
 from facere._names import Group, Names, ScopeEntry, build_group, calc_target, join_name
 from facere._targets import validate_groups
 from facere._virtuals import DeclaredStore, SourceEntry, Stores, VirtualEntry, find_shown
 
 
-@dataclass(frozen=True, slots=True)
-class Project:
+class Project(Frozen):
     """A root's rules and tasks, from the `fac_pys` it loaded, in load order. `by_name` maps each dotted name to its definitions, none for the name of a rule whose each= is empty, and holds no definition whose directory gives no name. `groups` holds each group, in declaration order. `scopes` maps the target of each scope, of a directory holding a fac.py or of a fac.Scope value a definition or group lies in, as calc_target returns it, to its entry, and `names` resolves the names of definitions, groups, and scopes to what they build. `graph` holds one step per definition, in order, whose keys are paths as normalize returns them and the engine keys of virtual outputs, whose digest is that of the rule's fingerprint, by rule in `fingerprints`, `pool_sizes` how many steps of each pool the graph names may run at once, and `producers_by_key` maps the path key of each output to its rule.
 
     `stores` holds each store a rule declares a virtual output of, by id, `virtuals` each virtual output by engine key, `sources` each virtual source by engine key, and `file_stores` the id of each FileStore by the path key of its file. `_virtual_targets` maps how messages show each virtual output a rule writes to its engine key.
     """
 
+    __slots__ = (
+        "_virtual_targets",
+        "by_name",
+        "definitions",
+        "fac_pys",
+        "file_stores",
+        "fingerprints",
+        "graph",
+        "groups",
+        "names",
+        "pool_sizes",
+        "producers_by_key",
+        "scopes",
+        "shared_modules",
+        "sources",
+        "stores",
+        "virtuals",
+    )
     fac_pys: tuple[FacPy, ...]
     definitions: tuple[Definition, ...]
     by_name: dict[str, list[Definition]]
@@ -56,6 +75,42 @@ class Project:
     sources: dict[str, SourceEntry]
     file_stores: dict[str, str]
     _virtual_targets: dict[str, str]
+
+    def __init__(
+        self,
+        fac_pys: tuple[FacPy, ...],
+        definitions: tuple[Definition, ...],
+        by_name: dict[str, list[Definition]],
+        groups: tuple[Group, ...],
+        scopes: dict[str, ScopeEntry],
+        names: Names,
+        graph: Graph,
+        fingerprints: dict[Definition, Fingerprint],
+        pool_sizes: dict[str, int],
+        producers_by_key: dict[str, Definition],
+        shared_modules: frozenset[str],
+        stores: dict[str, DeclaredStore],
+        virtuals: dict[str, VirtualEntry],
+        sources: dict[str, SourceEntry],
+        file_stores: dict[str, str],
+        virtual_targets: dict[str, str],
+    ) -> None:
+        object.__setattr__(self, "fac_pys", fac_pys)
+        object.__setattr__(self, "definitions", definitions)
+        object.__setattr__(self, "by_name", by_name)
+        object.__setattr__(self, "groups", groups)
+        object.__setattr__(self, "scopes", scopes)
+        object.__setattr__(self, "names", names)
+        object.__setattr__(self, "graph", graph)
+        object.__setattr__(self, "fingerprints", fingerprints)
+        object.__setattr__(self, "pool_sizes", pool_sizes)
+        object.__setattr__(self, "producers_by_key", producers_by_key)
+        object.__setattr__(self, "shared_modules", shared_modules)
+        object.__setattr__(self, "stores", stores)
+        object.__setattr__(self, "virtuals", virtuals)
+        object.__setattr__(self, "sources", sources)
+        object.__setattr__(self, "file_stores", file_stores)
+        object.__setattr__(self, "_virtual_targets", virtual_targets)
 
     def show(self, key: str) -> str:
         """Return how messages show the engine key `key`: a path as it is, a virtual output as its store or rule and key, and a virtual source as its key."""
@@ -107,23 +162,50 @@ class Project:
 
 
 def collect(context: Context, loader: Loader) -> Project:
-    """Load every fac.py through `loader` and return their validated rules and tasks, raising one FacereError listing every problem found."""
+    """Load every fac.py through `loader` and return their validated rules and tasks, raising one FacereError listing every problem found.
+
+    Where `context.is_process_start`, what the process holds once collection ends stays frozen out of the cyclic garbage collector's passes until `thaw`, as the project lives until the invocation ends.
+    """
     try:
-        return _collect(context, loader)
+        loaded = loader.load()
+        # Only after loading, so the fac.py files' own code runs with the collector as they left it.
+        with _freezing(context):
+            return _collect(context, loaded)
     except FacereError:
         if context.observed is not None:
             context.observed.note_collection_failed()
         raise
 
 
-def _collect(context: Context, loader: Loader) -> Project:
-    loaded = loader.load()
+@contextlib.contextmanager
+def _freezing(context: Context) -> Generator[None]:
+    """Pause the cyclic garbage collector over the block, then freeze every object it tracks, out of its later passes until `thaw`, where `context.is_process_start`: passes over a large project's objects, which live until the invocation ends, cost a no-op much and find next to no garbage. Freezing reaches every object, so only where the command line started the process, which no other code shares."""
+    if not context.is_process_start or not gc.isenabled():
+        yield
+        return
+    gc.disable()
+    try:
+        yield
+    finally:
+        gc.freeze()
+        gc.enable()
+
+
+def thaw(context: Context) -> None:
+    """Return what `collect` froze to the cyclic garbage collector, once the invocation that `context` belongs to is done with its projects."""
+    if context.is_process_start:
+        gc.unfreeze()
+
+
+def _collect(context: Context, loaded: Loaded) -> Project:
     errors: list[Diagnostic] = []
     trees: dict[str, ast.Module] = {}
-    validate_imports(context, loaded, trees, errors)
+    with context.timing("parse"):
+        validate_imports(context, loaded, trees, errors)
     stores = Stores(context.root)
     empty_names: set[str] = set()
-    definitions = tuple(define_all(context, loaded.module_globals, stores, errors, empty_names))
+    with context.timing("define"):
+        definitions = tuple(define_all(context, loaded.module_globals, stores, errors, empty_names))
     _validate_outputs(context, definitions, errors)
     producers = {output: definition for definition in definitions for output in definition.outputs}
     by_name: dict[str, list[Definition]] = {name: [] for name in empty_names}
@@ -145,10 +227,11 @@ def _collect(context: Context, loader: Loader) -> Project:
     writers = _validate_virtuals(definitions, stores, users, file_stores, errors)
     related = _map_related_outputs(definitions, outputs_by_key)
     file_store_outputs = _map_file_store_outputs(stores, writers)
-    store_codes = hash_store_codes(context, stores, users, trees, errors)
-    fingerprints = hash_fingerprints(
-        context, definitions, producers_by_key.keys(), stores, store_codes, trees, errors
-    )
+    with context.timing("fingerprint"):
+        store_codes = hash_store_codes(context, stores, users, trees, errors)
+        fingerprints = hash_fingerprints(
+            context, definitions, producers_by_key.keys(), stores, store_codes, trees, errors
+        )
     _validate_inputs(
         context, definitions, producers, outputs_by_key, related, file_store_outputs, errors
     )
@@ -204,11 +287,12 @@ def _map_file_store_outputs(
     stores: Stores, writers: dict[str, Definition]
 ) -> dict[str, tuple[str, ...]]:
     """Return the engine key of each virtual output a rule writes to each FileStore, by the path key of its file, which a rule reading the whole file is ordered after."""
+    path_keys = {store_id: calc_path_key(path) for store_id, path in stores.paths.items()}
     outputs: dict[str, list[str]] = {}
     for key, (store_id, _) in stores.entries.items():
-        path = stores.paths.get(store_id)
-        if path is not None and key in writers:
-            outputs.setdefault(calc_path_key(path), []).append(key)
+        path_key = path_keys.get(store_id)
+        if path_key is not None and key in writers:
+            outputs.setdefault(path_key, []).append(key)
     return {path_key: tuple(keys) for path_key, keys in outputs.items()}
 
 
@@ -340,11 +424,12 @@ def _build_graph(
     steps = []
     for definition in definitions:
         outputs = [output for path in definition.prerequisites for output in related[path]]
-        outputs.extend(
-            key
-            for path in definition.inputs
-            for key in file_store_outputs.get(calc_path_key(path), ())
-        )
+        if file_store_outputs and definition.inputs:
+            outputs.extend(
+                key
+                for path in definition.inputs
+                for key in file_store_outputs.get(calc_path_key(path), ())
+            )
         order_only = definition.order_only
         if outputs:
             inputs = frozenset(definition.inputs)

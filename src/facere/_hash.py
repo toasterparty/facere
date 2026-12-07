@@ -9,6 +9,7 @@ import copyreg
 import dis
 import hashlib
 import os
+import sys
 import types
 import typing
 from collections.abc import Callable, Iterator
@@ -69,7 +70,11 @@ def _feed_value(
     enclosing: frozenset[int],
 ) -> None:
     cls = type(value)
-    if value is None:
+    # A string first, since a rule's values hold more strings than anything else.
+    if cls is str:
+        assert isinstance(value, str)
+        feed(digest, b"S", value.encode("utf-8", "surrogatepass"))
+    elif value is None:
         feed(digest, b"N", b"")
     elif cls is bool:
         feed(digest, b"B", b"1" if value else b"0")
@@ -79,9 +84,6 @@ def _feed_value(
     elif cls is float:
         assert isinstance(value, float)
         feed(digest, b"F", value.hex().encode())
-    elif cls is str:
-        assert isinstance(value, str)
-        feed(digest, b"S", value.encode("utf-8", "surrogatepass"))
     elif cls is bytes:
         assert isinstance(value, bytes)
         feed(digest, b"Y", value)
@@ -262,10 +264,44 @@ def calc_code_text(fn: types.FunctionType, trees: dict[str, ast.Module]) -> str:
     """Return a dump of the syntax tree of `fn` without positions, docstrings, or decorators, parsing its file into `trees` once. A lambda, which no name finds, dumps its whole module."""
     if is_lambda(fn):
         module = parse(fn.__code__.co_filename, trees)
-        return ast.dump(_strip_docstrings(module), include_attributes=False)
+        return _dump(_strip_docstrings(module))
     stripped = _strip_docstrings(_find_function_node(fn, trees))
     stripped.decorator_list = []
-    return ast.dump(stripped, include_attributes=False)
+    return _dump(stripped)
+
+
+def _dump(node: ast.AST) -> str:
+    """Return `node` as `ast.dump` gives it without positions, which every fingerprint is taken over."""
+    if sys.version_info < (3, 15):
+        return ast.dump(node, include_attributes=False)
+    # From 3.15, ast.dump imports _colorize, which costs a no-op 15 ms.
+    return _dump_315(node)
+
+
+def _dump_315(node: object) -> str:
+    """Return `node` as Python 3.15's `ast.dump` gives it without positions: each field by name, but one left as its class's default, which is None, an empty list, or for a context, Load."""
+    if isinstance(node, ast.AST):
+        cls = type(node)
+        field_types = cls._field_types  # ty: ignore[missing-attribute] - from Python 3.13
+        assert isinstance(field_types, dict)
+        fields = []
+        for name in node._fields:
+            try:
+                value = getattr(node, name)
+            except AttributeError:
+                continue
+            if value is None and getattr(cls, name, ...) is None:
+                continue
+            field_type = field_types.get(name, object)
+            if value == [] and getattr(field_type, "__origin__", ...) is list:
+                continue
+            if isinstance(value, ast.Load) and field_type is ast.expr_context:
+                continue
+            fields.append(f"{name}={_dump_315(value)}")
+        return f"{cls.__name__}({', '.join(fields)})"
+    if isinstance(node, list):
+        return f"[{', '.join(_dump_315(item) for item in node)}]"
+    return repr(node)
 
 
 def _find_function_node(

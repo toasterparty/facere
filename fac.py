@@ -18,6 +18,7 @@ from typing import Any, cast
 
 import facere as fac
 import release
+from tools import benchmark_projects
 
 # The oldest release that runs this file, and the one CI runs it on, so this file may use only
 # what that release supports. Read by .github/actions/setup-fac/action.yml, so keep it on one line.
@@ -36,6 +37,16 @@ PYPI_INDEX = "https://pypi.org/simple/"
 ACTION_FILES = ".github/**/*.yml"
 ACTION_PIN = re.compile(r"(uses: )([\w.-]+/[\w.-]+)@v(\d+(?:\.\d+){0,2})(?![\w.])")
 RELEASE_TAG = re.compile(r"refs/tags/v(\d+)\.(\d+)\.(\d+)$", re.MULTILINE)
+
+BENCHMARK_TOOL = "tools/benchmark.py"
+BENCHMARK_GENERATOR = "tools/benchmark_projects.py"
+BENCHMARK_DIR = "build/benchmarks"
+BENCHMARK_PROJECT_RULES = [
+    {"project": name, "directory": f"{BENCHMARK_DIR}/{name}"}
+    for name in benchmark_projects.PROJECTS
+]
+BENCHMARK_PROJECT_DIRS = [row["directory"] for row in BENCHMARK_PROJECT_RULES]
+C_BENCHMARK_PROJECT = f"{BENCHMARK_DIR}/c"
 
 
 # A released Facere runs this file, so a broken tree can still build and test itself.
@@ -230,10 +241,31 @@ def coverage() -> None:
     _uv_run("coverage", "report", "-m", env=env)
 
 
+@fac.rule(each=BENCHMARK_PROJECT_RULES)
+def benchmark_project(
+    project: str, directory: fac.Output, generator: fac.Input = BENCHMARK_GENERATOR
+) -> None:
+    """Generate a project the benchmarks time, under `build/benchmarks/`."""
+    _remove_dir(directory)
+    benchmark_projects.generate(project, directory)
+
+
 @fac.task
-def bench(args: fac.Args) -> None:
-    """Time this tree's no-op on a generated C-shaped project, passing `tools/noop-benchmark.py` the arguments after --, such as --base HEAD."""
-    _uv_run("python", "tools/noop-benchmark.py", *args)
+def bench(
+    args: fac.Args, project: fac.Input = C_BENCHMARK_PROJECT, tool: fac.Input = BENCHMARK_TOOL
+) -> None:
+    """Time this tree's no-op on a generated C-shaped project, passing `tools/benchmark.py time` the arguments after --, such as --base HEAD."""
+    _uv_run("python", tool, "time", project, *args)
+
+
+@fac.task
+def bench_report(
+    args: fac.Args,
+    projects: list[fac.Input] = BENCHMARK_PROJECT_DIRS,
+    tool: fac.Input = BENCHMARK_TOOL,
+) -> None:
+    """Print where this tree's build and no-op spend their time on each generated project, never failing on a time, passing `tools/benchmark.py report` the arguments after --, such as --only c."""
+    _uv_run("python", tool, "report", *projects, *args)
 
 
 @fac.task

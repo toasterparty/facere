@@ -57,6 +57,34 @@ jobs:
             - uses: astral-sh/setup-uv@v10.4.2
             - run: uvx facere ci
 
+    # Report-only: they print where the time goes, read against the 300 ms budget by a person, and
+    # fail only where a benchmark itself fails, never on a time. Outside ci-pass and releases.
+    benchmarks:
+        if: github.event_name != 'workflow_dispatch'
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
+            - uses: ./.github/actions/setup-fac
+              with:
+                  python-version: "3.11"
+            - run: fac bench_report
+
+    windows-benchmark:
+        if: github.event_name != 'workflow_dispatch'
+        runs-on: windows-latest
+        timeout-minutes: 20
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
+            - uses: ./.github/actions/setup-fac
+              with:
+                  python-version: "3.11"
+            - run: fac bench_report -- --only c
+
     ci-pass:
         if: always()
         needs: [test, release-rehearsal]

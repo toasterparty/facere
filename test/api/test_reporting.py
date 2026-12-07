@@ -155,7 +155,8 @@ def test_success_prints_at_most_three_lines_of_its_own(fac: Fac) -> None:
 def test_elapsed_time_names_hours_and_minutes_once_past_them(
     root: Path, capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    readings = iter([0.0, 3725.3])
+    # The command line's entry, then the invocation's start and end.
+    readings = iter([0.0, 0.0, 3725.3])
     monkeypatch.setattr("facere._cli.time", SimpleNamespace(perf_counter=lambda: next(readings)))
     monkeypatch.chdir(root)
 
@@ -168,7 +169,7 @@ def test_elapsed_time_names_hours_and_minutes_once_past_them(
 def test_elapsed_time_under_a_minute_shows_seconds_only(
     root: Path, capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    readings = iter([0.0, 13.3])
+    readings = iter([0.0, 0.0, 13.3])
     monkeypatch.setattr("facere._cli.time", SimpleNamespace(perf_counter=lambda: next(readings)))
     monkeypatch.chdir(root)
 
@@ -181,7 +182,7 @@ def test_elapsed_time_under_a_minute_shows_seconds_only(
 def test_elapsed_time_under_a_second_shows_milliseconds(
     root: Path, capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    readings = iter([0.0, 0.523])
+    readings = iter([0.0, 0.0, 0.523])
     monkeypatch.setattr("facere._cli.time", SimpleNamespace(perf_counter=lambda: next(readings)))
     monkeypatch.chdir(root)
 

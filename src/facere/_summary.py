@@ -1,7 +1,6 @@
 """The line closing an invocation: how it ended, how long it took, what ran, and what was already current."""
 
 import enum
-from dataclasses import dataclass, field
 
 from facere._diagnostics import Diagnostic
 
@@ -35,21 +34,32 @@ _LEADS = {
 }
 
 
-@dataclass(slots=True)
 class Summary:
     """What an invocation did.
 
     `failed` counts the rules and tasks that failed. `ended` holds one note per recipe that an interrupt or a stop ended, and `unsettled` one warning per rule that an input changing during its recipe left stale twice in a row. `is_query` holds for a query mode, such as --list, which builds nothing, so its closing line says nothing of work. `stale` counts the rules --check found stale.
     """
 
-    is_query: bool = False
-    tasks_run: int = 0
-    rules_run: int = 0
-    stale: int = 0
-    outputs_current: int = 0
-    failed: int = 0
-    ended: list[Diagnostic] = field(default_factory=list)
-    unsettled: list[Diagnostic] = field(default_factory=list)
+    __slots__ = (
+        "ended",
+        "failed",
+        "is_query",
+        "outputs_current",
+        "rules_run",
+        "stale",
+        "tasks_run",
+        "unsettled",
+    )
+
+    def __init__(self, is_query: bool = False) -> None:
+        self.is_query = is_query
+        self.tasks_run = 0
+        self.rules_run = 0
+        self.stale = 0
+        self.outputs_current = 0
+        self.failed = 0
+        self.ended: list[Diagnostic] = []
+        self.unsettled: list[Diagnostic] = []
 
 
 def format_summary(summary: Summary, elapsed_s: float, outcome: Outcome) -> str:

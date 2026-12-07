@@ -9,12 +9,12 @@ import re
 import types
 import typing
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
 from typing import NamedTuple
 
 from facere._api import Args, Scope, Virtual
 from facere._context import FAC_PY_NAME, Context, Declaration, Kind, Location, Pool, normalize
 from facere._diagnostics import Diagnostic, Note
+from facere._frozen import Frozen
 from facere._names import calc_target, find_invalid_char, join_name
 from facere._version import VERSION
 from facere._virtuals import Stores, VirtualError
@@ -51,6 +51,23 @@ class _PathSlot(NamedTuple):
         return f"list[{name}]" if self.is_list else name
 
 
+class _Parameters(NamedTuple):
+    """A recipe's parameters, read from its signature once for every each= row: each one's default by name in order, `inspect.Parameter.empty` where it has none, then the names of those passed by position and of those passed by keyword only."""
+
+    defaults: dict[str, object]
+    positional: tuple[str, ...]
+    keyword_only: tuple[str, ...]
+
+
+def _calc_parameters(signature: inspect.Signature) -> _Parameters:
+    parameters = signature.parameters.values()
+    return _Parameters(
+        {p.name: p.default for p in parameters},
+        tuple(p.name for p in parameters if p.kind is not p.KEYWORD_ONLY),
+        tuple(p.name for p in parameters if p.kind is p.KEYWORD_ONLY),
+    )
+
+
 class _Declared(typing.Protocol):
     @property
     def location(self) -> Location: ...
@@ -66,13 +83,38 @@ def diagnose(subject: _Declared, message: str, notes: tuple[Note, ...] = ()) -> 
     return Diagnostic(subject.location, message, notes)
 
 
-@dataclass(frozen=True, slots=True, eq=False)
-class Definition:
+class Definition(Frozen):
     """A rule, or a task when `is_task`, with every parameter filled.
 
     `fac_py` is the defining fac.py relative to the root, `scope` the fac.Scope its parameter annotated so holds, `file_name` the name within that file, which the scope's parts prefix, and `name` the full dotted name, or None where the fac.py lies in a directory that gives no name part. `args_slot` places a task's fac.Args parameter: an index into `args`, a key of `kwargs`, or None when it has none. `path_values` holds the paths of each fac.Input, fac.OrderOnly, and fac.Output parameter, and the engine key of each fac.Virtual. `virtual_inputs` and `virtual_outputs` map the engine key of each virtual output the rule reads and writes to its fac.Virtual, `virtual_sources` that of each virtual source it inputs, and `shown_outputs` holds its outputs as messages show them, the paths first.
     """
 
+    __slots__ = (
+        "args",
+        "args_slot",
+        "fac_py",
+        "file_name",
+        "fn",
+        "inputs",
+        "is_always",
+        "is_default",
+        "is_task",
+        "kwargs",
+        "location",
+        "name",
+        "order_only",
+        "origin",
+        "outputs",
+        "path_values",
+        "pool",
+        "scope",
+        "shown_outputs",
+        "text_values",
+        "values",
+        "virtual_inputs",
+        "virtual_outputs",
+        "virtual_sources",
+    )
     is_task: bool
     fac_py: str
     scope: Scope | None
@@ -97,6 +139,58 @@ class Definition:
     virtual_outputs: dict[str, Virtual]
     virtual_sources: dict[str, Virtual]
     shown_outputs: tuple[str, ...]
+
+    def __init__(
+        self,
+        is_task: bool,
+        fac_py: str,
+        scope: Scope | None,
+        file_name: str,
+        name: str | None,
+        location: Location,
+        origin: Location,
+        is_default: bool,
+        is_always: bool,
+        pool: Pool | None,
+        fn: Callable[..., object],
+        args: tuple[object, ...],
+        kwargs: dict[str, object],
+        inputs: tuple[str, ...],
+        order_only: tuple[str, ...],
+        outputs: tuple[str, ...],
+        values: dict[str, object],
+        text_values: dict[str, object],
+        path_values: dict[str, object],
+        args_slot: int | str | None,
+        virtual_inputs: dict[str, Virtual],
+        virtual_outputs: dict[str, Virtual],
+        virtual_sources: dict[str, Virtual],
+        shown_outputs: tuple[str, ...],
+    ) -> None:
+        object.__setattr__(self, "is_task", is_task)
+        object.__setattr__(self, "fac_py", fac_py)
+        object.__setattr__(self, "scope", scope)
+        object.__setattr__(self, "file_name", file_name)
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "location", location)
+        object.__setattr__(self, "origin", origin)
+        object.__setattr__(self, "is_default", is_default)
+        object.__setattr__(self, "is_always", is_always)
+        object.__setattr__(self, "pool", pool)
+        object.__setattr__(self, "fn", fn)
+        object.__setattr__(self, "args", args)
+        object.__setattr__(self, "kwargs", kwargs)
+        object.__setattr__(self, "inputs", inputs)
+        object.__setattr__(self, "order_only", order_only)
+        object.__setattr__(self, "outputs", outputs)
+        object.__setattr__(self, "values", values)
+        object.__setattr__(self, "text_values", text_values)
+        object.__setattr__(self, "path_values", path_values)
+        object.__setattr__(self, "args_slot", args_slot)
+        object.__setattr__(self, "virtual_inputs", virtual_inputs)
+        object.__setattr__(self, "virtual_outputs", virtual_outputs)
+        object.__setattr__(self, "virtual_sources", virtual_sources)
+        object.__setattr__(self, "shown_outputs", shown_outputs)
 
     @property
     def prerequisites(self) -> tuple[str, ...]:
@@ -196,19 +290,22 @@ def _define(
     directory_scope = declaration.fac_py.scope
     if not rows and directory_scope is not None:
         empty_names.add(join_name((*directory_scope, local_name)))
+    parameters = _calc_parameters(signature)
+    scope_parameter = next((name for name, slot in slots.items() if slot is _Slot.SCOPE), None)
     for index, row in enumerate(rows):
         if not isinstance(row, dict):
             problems.append(f"each= item {index} is a {type(row).__name__}, not a dict")
             continue
-        bound = _bind(signature, slots, row, index, declaration.values, problems)
+        bound = _bind(parameters, slots, row, index, declaration.values, problems)
         if bound is None:
             continue
         definition = _build_definition(
             context,
             declaration,
             local_name,
-            signature,
+            parameters,
             slots,
+            scope_parameter,
             bound,
             stores,
             problems,
@@ -324,17 +421,19 @@ def _mentions_kind(hint: object) -> bool:
 
 
 def _bind(
-    signature: inspect.Signature,
+    parameters: _Parameters,
     slots: dict[str, _Slot | _PathSlot],
     row: Mapping[typing.Any, object],
     index: int,
     values: dict[str, object],
     problems: list[str],
 ) -> dict[str, object] | None:
+    defaults = parameters.defaults
+    empty = inspect.Parameter.empty
     unknown = [
         f"each= item {index} fills {key!r}, which names no parameter"
         for key in row
-        if key not in signature.parameters
+        if key not in defaults
     ]
     conflicts = [
         f"parameter {key} gets a value from both each= and keyword argument {key}="
@@ -348,36 +447,44 @@ def _bind(
         if slot is _Slot.ARGS and name in bound
     ]
     for name, slot in slots.items():
-        if slot is _Slot.ARGS and signature.parameters[name].default is inspect.Parameter.empty:
+        if slot is _Slot.ARGS and defaults[name] is empty:
             bound.setdefault(name, ())
     missing = [
-        f"parameter {p.name} has no value"
-        for p in signature.parameters.values()
-        if p.name not in bound and p.default is p.empty
+        f"parameter {name} has no value"
+        for name, default in defaults.items()
+        if name not in bound and default is empty
     ]
     problems.extend([*unknown, *conflicts, *filled_args, *missing])
     if unknown or conflicts or filled_args or missing:
         return None
-    return {p.name: bound.get(p.name, p.default) for p in signature.parameters.values()}
+    return {name: bound.get(name, default) for name, default in defaults.items()}
 
 
 def _build_definition(
     context: Context,
     declaration: Declaration,
     local_name: str,
-    signature: inspect.Signature,
+    parameters: _Parameters,
     slots: dict[str, _Slot | _PathSlot],
+    scope_parameter: str | None,
     bound: dict[str, object],
     stores: Stores,
     problems: list[str],
 ) -> Definition | None:
-    scope = _find_scope(slots, bound, problems)
-    file_name = join_name((*(scope.parts if scope else ()), local_name))
+    """Return the definition of one each= row, whose arguments `bound` holds, or None, adding its problems to `problems`. `scope_parameter` names the parameter annotated fac.Scope, if any."""
+    scope = None
+    if scope_parameter is not None:
+        scope = _find_scope(scope_parameter, bound[scope_parameter], problems)
+    file_name = local_name if scope is None else join_name((*scope.parts, local_name))
     directory_scope = declaration.fac_py.scope
     target = calc_target(declaration.fac_py.relative, directory_scope, file_name)
     name = None if directory_scope is None else target
-    paths_by_kind: dict[Kind, list[str]] = {kind: [] for kind in _PATH_ANNOTATIONS}
-    virtuals_by_kind: dict[Kind, dict[str, Virtual]] = {Kind.INPUT: {}, Kind.OUTPUT: {}}
+    # Lists and dicts of their own, not dicts keyed by Kind, whose hash is a Python call.
+    inputs: list[str] = []
+    order_only: list[str] = []
+    outputs: list[str] = []
+    virtual_inputs: dict[str, Virtual] = {}
+    virtual_outputs: dict[str, Virtual] = {}
     virtual_sources: dict[str, Virtual] = {}
     filled: dict[str, object] = {}
     values: dict[str, object] = {}
@@ -394,8 +501,9 @@ def _build_definition(
             if keyed is None:
                 are_paths_valid = False
                 continue
+            stored = virtual_inputs if slot.kind is Kind.INPUT else virtual_outputs
             for key, virtual in keyed:
-                held = virtual_sources if virtual.store is None else virtuals_by_kind[slot.kind]
+                held = virtual_sources if virtual.store is None else stored
                 held[key] = virtual
             keys = [key for key, _ in keyed]
             path_values[parameter] = keys if slot.is_list else keys[0]
@@ -405,17 +513,19 @@ def _build_definition(
             if paths is None:
                 are_paths_valid = False
                 continue
-            paths_by_kind[slot.kind].extend(paths)
+            if slot.kind is Kind.INPUT:
+                inputs.extend(paths)
+            elif slot.kind is Kind.OUTPUT:
+                outputs.extend(paths)
+            else:
+                order_only.extend(paths)
             value = path_values[parameter] = paths if slot.is_list else paths[0]
         elif slot is _Slot.TEXT:
             text_values[parameter] = value
         elif slot is _Slot.VALUE:
             values[parameter] = value
         filled[parameter] = value
-    outputs = paths_by_kind[Kind.OUTPUT]
-    virtual_inputs = virtuals_by_kind[Kind.INPUT]
-    virtual_outputs = virtuals_by_kind[Kind.OUTPUT]
-    if declaration.is_task and paths_by_kind[Kind.ORDER_ONLY]:
+    if declaration.is_task and order_only:
         problems.append(
             f"task {target} declares a fac.OrderOnly input, which only a rule's record can use, since a task records nothing"
         )
@@ -437,11 +547,9 @@ def _build_definition(
         )
     if problems:
         return None
-    positional = [p.name for p in signature.parameters.values() if p.kind is not p.KEYWORD_ONLY]
-    args = tuple(filled[parameter] for parameter in positional)
-    kwargs = {
-        p.name: filled[p.name] for p in signature.parameters.values() if p.kind is p.KEYWORD_ONLY
-    }
+    positional = parameters.positional
+    args = tuple([filled[parameter] for parameter in positional])
+    kwargs = {parameter: filled[parameter] for parameter in parameters.keyword_only}
     args_slot = None
     if args_parameters:
         (parameter,) = args_parameters
@@ -460,8 +568,8 @@ def _build_definition(
         fn=declaration.fn,
         args=args,
         kwargs=kwargs,
-        inputs=tuple(paths_by_kind[Kind.INPUT]),
-        order_only=tuple(paths_by_kind[Kind.ORDER_ONLY]),
+        inputs=tuple(inputs),
+        order_only=tuple(order_only),
         outputs=tuple(outputs),
         values=values,
         text_values=text_values,
@@ -477,14 +585,8 @@ def _build_definition(
     )
 
 
-def _find_scope(
-    slots: dict[str, _Slot | _PathSlot], bound: dict[str, object], problems: list[str]
-) -> Scope | None:
-    """Return the fac.Scope a row gives the parameter annotated so, or None where it gives None or there is none, adding a problem where it gives anything else."""
-    parameter = next((name for name, slot in slots.items() if slot is _Slot.SCOPE), None)
-    if parameter is None:
-        return None
-    value = bound[parameter]
+def _find_scope(parameter: str, value: object, problems: list[str]) -> Scope | None:
+    """Return `value`, which a row gives `parameter`, annotated fac.Scope, where it is a fac.Scope, or None where it is None, adding a problem where it is anything else."""
     if value is None or isinstance(value, Scope):
         return value
     problems.append(
@@ -499,8 +601,9 @@ def _normalize_paths(
     items = value if slot.is_list else [value]
     if isinstance(items, list | tuple):
         paths = [item for item in items if isinstance(item, str) and item]
-        uri = next((path for path in paths if _URI.match(path)), None)
-        if uri is not None and slot.kind is Kind.INPUT:
+        is_input = slot.kind is Kind.INPUT
+        uri = next((path for path in paths if _URI.match(path)), None) if is_input else None
+        if uri is not None:
             problems.append(
                 f"parameter {parameter} is annotated {slot.annotation} but holds the URI {uri!r}, not a path, and an input that is no file is a fac.Virtual"
             )
@@ -518,8 +621,10 @@ def _key_virtuals(
     stores: Stores, parameter: str, slot: _PathSlot, value: object, problems: list[str]
 ) -> list[tuple[str, Virtual]] | None:
     """Return the engine key of each virtual output or virtual source a fac.Input[fac.Virtual] or fac.Output[fac.Virtual] parameter holds, with its fac.Virtual, or None where it holds anything else."""
-    items = value if slot.is_list else [value]
-    if not isinstance(items, list | tuple) or not all(isinstance(item, Virtual) for item in items):
+    items = value if slot.is_list else (value,)
+    if not isinstance(items, list | tuple) or not all(
+        [isinstance(item, Virtual) for item in items]
+    ):
         expected = "a list of fac.Virtual values" if slot.is_list else "a fac.Virtual"
         problems.append(
             f"parameter {parameter} is annotated {slot.annotation} but holds {value!r}, not {expected}"

@@ -5,11 +5,11 @@ from __future__ import annotations
 import hashlib
 import typing
 from collections.abc import Callable
-from dataclasses import dataclass
 from typing import NamedTuple
 
 from facere._api import FileStore, Virtual
 from facere._context import Location, calc_path_key, normalize
+from facere._frozen import Frozen
 from facere._hash import UnhashableValueError, calc_type_name, calc_value_digest, feed, feed_value
 
 _STORE_METHODS = ("stamp", "read", "update")
@@ -19,19 +19,35 @@ class VirtualError(Exception):
     """A fac.Virtual whose store, signature function, or key Facere can't hash, described as what a parameter holds."""
 
 
-@dataclass(frozen=True, slots=True, eq=False)
-class DeclaredStore:
+class DeclaredStore(Frozen):
     """A store holding a virtual output some rule declares.
 
     `id` digests its identity: a FileStore's `path`, as normalize returns it, else its class and attributes. `name` is how messages show it, `attributes` digests what its attributes held as collection ended, and `location` is the first rule declaring one of its virtual outputs.
     """
 
+    __slots__ = ("attributes", "id", "location", "name", "path", "value")
     id: str
     value: object
     path: str | None
     name: str
     attributes: str
     location: Location
+
+    def __init__(
+        self,
+        id: str,
+        value: object,
+        path: str | None,
+        name: str,
+        attributes: str,
+        location: Location,
+    ) -> None:
+        object.__setattr__(self, "id", id)
+        object.__setattr__(self, "value", value)
+        object.__setattr__(self, "path", path)
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "attributes", attributes)
+        object.__setattr__(self, "location", location)
 
 
 class VirtualEntry(NamedTuple):

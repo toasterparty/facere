@@ -62,7 +62,7 @@ MUTANTS = {
     ),
     "input-content-unhashed": (
         "_engine.py",
-        "    if trace.inputs != tuple((key, digests[key]) for key in inputs):",
+        "    if trace.inputs != tuple([(key, digests[key]) for key in inputs]):",
         "    if False:",
     ),
     "executable-bit-ignored": (
@@ -82,8 +82,8 @@ MUTANTS = {
     ),
     "shadowing-off": (
         "_build.py",
-        "    if not _state.has_added_names(records):\n        return records",
-        "    if True:\n        return records",
+        "    if not _state.has_added_names(records):\n        return {}, None",
+        "    if True:\n        return {}, None",
     ),
     "order-only-paths-unhashed": (
         "_define.py",

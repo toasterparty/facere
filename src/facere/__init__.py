@@ -3,7 +3,12 @@
 The user documentation ships as Markdown in this package's `doc/` directory, beside this file: read `doc/README.md` first, and follow its links in reading order. `fac --help` documents the command line.
 """
 
-from facere._api import (
+import time as _time
+
+# Read before Facere's own imports, so --timings can tell the interpreter's start from them.
+_STARTED = (_time.process_time(), _time.perf_counter())
+
+from facere._api import (  # noqa: E402 - after _STARTED, which times these imports
     Args,
     Console,
     FileStore,
@@ -33,8 +38,8 @@ from facere._api import (
     write,
     write_text,
 )
-from facere._cli import main
-from facere._command import capture, run
+from facere._cli import main  # noqa: E402
+from facere._command import capture, run  # noqa: E402
 
 __all__ = [
     "Args",

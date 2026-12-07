@@ -9,7 +9,6 @@ import os
 import posixpath
 import sys
 from collections.abc import Callable, Collection, Iterable, Mapping
-from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, TypeVar, overload
 
@@ -34,6 +33,7 @@ from facere._context import (
     normalize,
 )
 from facere._diagnostics import Diagnostic, FacereError, Note, find_caller_locations, override
+from facere._frozen import Frozen
 from facere._hash import UnhashableValueError, calc_value_digest
 from facere._match import validate_pattern
 from facere._names import TargetError, is_assignment, is_name_part, join_name, parse_target
@@ -142,16 +142,37 @@ class _Out(enum.Enum):
     NAME = enum.auto()
 
 
-@dataclass(frozen=True, slots=True)
-class Scope:
+class Scope(Frozen):
     """A scope, as `fac.scope` returns it: a value naming a group of rules and tasks and their place in the output directory. A rule or task joins it through a parameter annotated `fac.Scope`, or `fac.Scope | None`, answering to the scope's name followed by its own.
 
     `parts` holds the scope's name parts, from the outermost scope; `defaults` whether each of those scopes is a default, so its last is this scope's own; and `out_dir` the scope's directory relative to the output directory, or None for the output directory itself. Two scopes are equal when all three are.
     """
 
+    __slots__ = ("defaults", "out_dir", "parts")
     parts: tuple[str, ...]
     out_dir: str | None
     defaults: tuple[bool, ...]
+
+    def __init__(
+        self, parts: tuple[str, ...], out_dir: str | None, defaults: tuple[bool, ...]
+    ) -> None:
+        object.__setattr__(self, "parts", parts)
+        object.__setattr__(self, "out_dir", out_dir)
+        object.__setattr__(self, "defaults", defaults)
+
+    @override
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not type(self):
+            return NotImplemented
+        return (self.parts, self.out_dir, self.defaults) == (
+            other.parts,
+            other.out_dir,
+            other.defaults,
+        )
+
+    @override
+    def __hash__(self) -> int:
+        return hash((self.parts, self.out_dir, self.defaults))
 
     @property
     def is_default(self) -> bool:

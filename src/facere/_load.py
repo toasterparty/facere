@@ -12,24 +12,23 @@ import types
 from collections.abc import Generator
 from typing import NamedTuple
 
-from facere import _bytecode
+from facere import _bytecode, _state
 from facere._audit import ensure_audit_hook
+from facere._cache import DirectoryListings
 from facere._context import (
     FAC_PY_NAME,
     Context,
     FacPy,
     Location,
     find_project_path,
-    holds_state,
     is_hidden,
-    is_hidden_name,
     is_under_root,
-    is_within,
 )
 from facere._diagnostics import Diagnostic, FacereError, Note
 from facere._hash import parse
 from facere._match import matches_directory
 from facere._names import is_name_part
+from facere._observed import note_walked
 
 _MODULE_NAME = "__fac__"
 # A fac.py below the root runs as `__fac__:lib/fac.py`, a name no import statement can spell.
@@ -63,12 +62,16 @@ class Loader:
         _bytecode.ensure_checked(context.root)
         if context.observed is not None:
             ensure_audit_hook()
-        context.is_loading = True
-        try:
-            return _load_all(context)
-        finally:
-            context.is_loading = False
-            context.loading = None
+        return _load_all(context)
+
+
+def ensure_listings(context: Context) -> DirectoryListings:
+    """Return the invocation's directory listings, reading those the state saved the first time."""
+    if context.listings is None:
+        context.listings = DirectoryListings(
+            context.root, _state.load_directories(context.state_path), context.file_systems
+        )
+    return context.listings
 
 
 @contextlib.contextmanager
@@ -80,11 +83,15 @@ def enter_root(context: Context) -> Generator[Loader]:
     saved_prefix = sys.pycache_prefix
     saved_modules = dict(sys.modules)
     try:
-        os.chdir(root)
-        sys.path.append(root)
-        # The import system caches directory listings, which a coarse mtime may leave stale across in-process invocations.
-        importlib.invalidate_caches()
-        sys.pycache_prefix = os.path.abspath(os.path.join(root, context.pycache_dir))
+        with context.timing("enter"):
+            os.chdir(root)
+            sys.path.append(root)
+            # The import system caches directory listings, which a coarse mtime may leave stale across in-process
+            # invocations or after code that wrote a module. Where the invocation started the process, no code but
+            # Facere's own ran, and invalidating them would import importlib.metadata, which costs a no-op 5 ms.
+            if not context.is_process_start:
+                importlib.invalidate_caches()
+            sys.pycache_prefix = os.path.abspath(os.path.join(root, context.pycache_dir))
         yield Loader(context, saved_modules)
     finally:
         os.chdir(start_dir)
@@ -146,7 +153,8 @@ def _load_all(context: Context) -> Loaded:
     fac_pys = [root_fac_py]
     # The root's fac.py decides which others load, so a root that failed to load loads no other.
     if not failures:
-        fac_pys.extend(_find_fac_pys(context))
+        with context.timing("walk"):
+            fac_pys.extend(_find_fac_pys(context))
         for fac_py in fac_pys[1:]:
             _execute(context, fac_py, module_globals, failures)
     if failures:
@@ -167,16 +175,19 @@ def _load_all(context: Context) -> Loaded:
 
 
 def _find_fac_pys(context: Context) -> list[FacPy]:
-    """Return every fac.py below the root but its own, in pre-order with each directory's subdirectories sorted by name, outside hidden directories, the output directory, directories holding Facere's state, linked directories, and those fac.exclude names."""
+    """Return every fac.py below the root but its own, in pre-order with each directory's subdirectories sorted by name, outside hidden directories, the output directory, directories holding Facere's state, linked directories, and those fac.exclude names. A watch's cycle observes each directory walked."""
     found = []
-    root = context.root
-    # A drive root, as C:\, already ends in a separator.
-    prefix_len = len(os.path.join(root, ""))
-    for directory, names, files in os.walk(root):
-        relative = directory[prefix_len:].replace(os.sep, "/") or "."
-        names[:] = sorted(name for name in names if _is_walked(context, relative, name))
-        if relative != "." and FAC_PY_NAME in files:
-            path = os.path.join(directory, FAC_PY_NAME)
+    observed = context.observed
+    walked = ensure_listings(context).walk(
+        context.out_dir,
+        lambda relative: any(matches_directory(parts, relative) for parts in context.exclusions),
+    )
+    for directory in walked:
+        relative = directory.relative
+        if observed is not None:
+            note_walked(observed, relative, directory.list_names())
+        if relative != "." and directory.has_file(FAC_PY_NAME):
+            path = os.path.join(context.root, os.path.normpath(relative), FAC_PY_NAME)
             found.append(FacPy(path, f"{relative}/{FAC_PY_NAME}", _calc_scope(relative)))
     return found
 
@@ -185,17 +196,6 @@ def _calc_scope(relative_dir: str) -> tuple[str, ...] | None:
     """Return the name parts of the directory `relative_dir`, relative to the root with `/`, or None where one of its parts is no name part."""
     parts = tuple(relative_dir.split("/"))
     return parts if all(is_name_part(part) for part in parts) else None
-
-
-def _is_walked(context: Context, parent: str, name: str) -> bool:
-    if is_hidden_name(name):
-        return False
-    relative = name if parent == "." else f"{parent}/{name}"
-    if is_within(relative, context.out_dir):
-        return False
-    if any(matches_directory(parts, relative) for parts in context.exclusions):
-        return False
-    return not holds_state(os.path.join(context.root, relative))
 
 
 def _execute(
@@ -212,10 +212,13 @@ def _execute(
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
     context.loading = fac_py
+    context.is_loading = True
+    timings = context.timings
     try:
-        with open(fac_py.path, "rb") as file:
-            source = file.read()
-        exec(compile(source, fac_py.path, "exec"), module.__dict__)  # noqa: S102 - running fac.py is collection
+        with contextlib.nullcontext() if timings is None else timings.loading(fac_py.relative):
+            with open(fac_py.path, "rb") as file:
+                source = file.read()
+            exec(compile(source, fac_py.path, "exec"), module.__dict__)  # noqa: S102 - running fac.py is collection
     except FacereError as error:
         failures.append(error)
         return
@@ -227,6 +230,7 @@ def _execute(
         failures.append(_to_load_error(fac_py, error))
         return
     finally:
+        context.is_loading = False
         context.loading = None
     module_globals[fac_py.path] = module.__dict__
 

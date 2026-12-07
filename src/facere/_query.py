@@ -100,7 +100,7 @@ def format_check_json(
             if explanation is None
             else [{"reason": str(explanation.word), "detail": explanation.detail}]
         )
-        record["after"] = [_calc_id(other) for other in checked.after.get(rule, ())]
+        record["after"] = [calc_id(other) for other in checked.after.get(rule, ())]
         records.append(record)
     return _format_document(root, out_dir, records)
 
@@ -126,7 +126,7 @@ def _build_record(
 ) -> dict[str, object]:
     location = definition.location
     return {
-        "id": _calc_id(definition),
+        "id": calc_id(definition),
         "name": definition.target,
         "kind": "task" if definition.is_task else "rule",
         "doc": inspect.getdoc(definition.fn),
@@ -153,7 +153,7 @@ def _build_record(
     }
 
 
-def _calc_id(definition: Definition) -> str:
+def calc_id(definition: Definition) -> str:
     """Return the target that builds `definition` alone: a rule's first output as messages show it, a task's name."""
     return definition.target if definition.is_task else definition.shown_outputs[0]
 

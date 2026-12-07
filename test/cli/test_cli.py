@@ -39,6 +39,7 @@ def test_help_documents_every_flag_and_exit_status_without_a_fac_py(tmp_path: Pa
         "--check",
         "--inputs",
         "--outputs",
+        "--timings",
         "--version",
         "--",
     )
@@ -71,6 +72,45 @@ def test_successful_build_exits_zero(root: Path) -> None:
 
     assert result.status == 0, result.err
     assert result.err == "Finished in <elapsed>. Executed 1 rule.\n"
+
+
+@pytest.mark.project("touch")
+def test_a_no_op_imports_no_module_only_a_recipe_an_error_or_help_needs(root: Path) -> None:
+    assert run_fac(root).status == 0
+    unneeded = (
+        "_colorize",
+        "dataclasses",
+        "importlib.metadata",
+        "shutil",
+        "subprocess",
+        "traceback",
+    )
+    check = f"import sys; from facere._cli import console_main; sys.argv[1:] = ['-q']; console_main(); print([name for name in {unneeded!r} if name in sys.modules])"
+
+    completed = subprocess.run(
+        [sys.executable, "-c", check], cwd=root, capture_output=True, text=True, check=False
+    )
+
+    assert (
+        mask_elapsed(completed.stderr)
+        == "Finished in <elapsed>. No work to do. 1 output up to date.\n"
+    )
+    assert completed.stdout == "[]\n"
+
+
+@pytest.mark.project("collector")
+def test_recipes_run_with_the_garbage_collector_on_and_an_invocation_leaves_nothing_frozen(
+    root: Path,
+) -> None:
+    check = "import gc, sys; from facere._cli import console_main; sys.argv[1:] = ['-q']; console_main(); print(gc.isenabled(), gc.get_freeze_count())"
+
+    completed = subprocess.run(
+        [sys.executable, "-c", check], cwd=root, capture_output=True, text=True, check=False
+    )
+
+    assert mask_elapsed(completed.stderr) == "Finished in <elapsed>. Executed 1 rule.\n"
+    assert completed.stdout == "True 0\n"
+    assert (root / "build" / "collector.txt").read_text() == "enabled True"
 
 
 @pytest.mark.project("exit")

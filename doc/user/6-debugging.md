@@ -135,6 +135,6 @@ Ignore keys, and `kind` and `reason` values, that you do not know: a release may
 
 ## See where the time goes
 
-*(planned)* `fac --timings` will print interpreter start, collection, hashing, and each rule's duration, along with the critical path.
+*(0.4)* `fac --timings` prints, before the closing line, where the invocation's time went: each phase from the interpreter's start to saving the state, each `fac.py`'s execution with the slowest imports it starts, the slowest rules and tasks that executed, and the critical path, the chain of them that the build waited on longest. With `--json`, it prints the same as one line of JSON on stderr, since stdout belongs to the commands. Its phases are Facere's internals, so read it to find what slows a build, not to script against: it may change in any release.
 
 [<- Virtual outputs](./5-virtual-outputs.md) | [Best practices ->](./7-best-practices.md)

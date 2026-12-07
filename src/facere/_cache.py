@@ -1,4 +1,4 @@
-"""The hash cache, which pairs each file's hash with a stat taken before reading it, so an untouched file costs one stat, and the snapshot that a file a recipe first reports is compared against."""
+"""The hash cache, which pairs each file's hash with a stat taken before reading it, so an untouched file costs one stat, the directory listings, which do the same for each directory a walk of the tree enters, and the snapshot that a file a recipe first reports is compared against."""
 
 import enum
 import hashlib
@@ -8,7 +8,7 @@ import stat
 import sys
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from typing import NamedTuple
 
 from facere._context import (
@@ -29,6 +29,8 @@ if sys.platform == "win32":
 
 # Timestamp granularity can't be known, from a timer tick to FAT's 2 s, so the margin is fixed.
 _RACY_MARGIN_NS = 2_000_000_000
+# Joins the names in a directory listing, since no name holds it.
+_NAME_SEPARATOR = "/"
 
 Stamp = str | tuple[object, ...]
 """What a stat shows of a file, or for a directory, of every entry in its tree, so a change shows as a different stamp even where the content ends as it was."""
@@ -48,6 +50,57 @@ class Listing(NamedTuple):
     stamp: str
     entries: tuple[str, ...]
     is_racy: bool
+
+
+class DirectoryListing(NamedTuple):
+    """A directory's entries as a walk of the tree reads them, with the stamp of the stat taken before listing it: its subdirectories, less hidden ones and links, sorted, every entry that is neither a directory nor a link, joined by `/`, every link, and whether an entry is named like the state's directory, so the directory may hold another output directory's state.
+
+    No name holds `/`, and joined names cost reading the state one string per directory rather than one per file, which only the walks that list every file pay.
+    """
+
+    stamp: str
+    dirs: tuple[str, ...]
+    files: str
+    links: tuple[str, ...]
+    has_state_dir: bool
+
+
+class WalkedDirectory(NamedTuple):
+    """A directory a walk reached, by its path relative to the root, as normalize returns it, and its absolute path, with its listing."""
+
+    relative: str
+    path: str
+    listing: DirectoryListing
+
+    def has_file(self, name: str) -> bool:
+        """Say whether the directory holds an entry `name` that is not a directory, a link to a file included."""
+        if name in self.listing.links:
+            return not os.path.isdir(os.path.join(self.path, name))
+        return f"{_NAME_SEPARATOR}{name}{_NAME_SEPARATOR}" in (
+            f"{_NAME_SEPARATOR}{self.listing.files}{_NAME_SEPARATOR}"
+        )
+
+    def list_files(self) -> list[str]:
+        """Return the names of the entries that are not directories, resolving each link now, since its target may change while the directory doesn't."""
+        listing = self.listing
+        files = listing.files.split(_NAME_SEPARATOR) if listing.files else []
+        files.extend(
+            name for name in listing.links if not os.path.isdir(os.path.join(self.path, name))
+        )
+        return files
+
+    def list_names(self) -> list[str]:
+        """Return the name of every entry but hidden directories."""
+        listing = self.listing
+        files = listing.files.split(_NAME_SEPARATOR) if listing.files else []
+        return [*listing.dirs, *files, *listing.links]
+
+
+class ListingChanges(NamedTuple):
+    """The listings a DirectoryListings added or replaced, by directory, and the directories whose listings it dropped, since it last gave its changes."""
+
+    saved: dict[str, DirectoryListing]
+    removed: frozenset[str]
 
 
 class Hashed(NamedTuple):
@@ -82,16 +135,17 @@ class HashCache:
     An entry is trusted where its stamp matches a stat of the file, it isn't racy, and its file system's timestamps prove something. The clock's reading as the cache is created, which starts the session, decides what is racy. Any thread may call any method: one lock guards the changes to save, and is never held while a file is read.
     """
 
-    def __init__(self, entries: dict[str, Entry]) -> None:
+    def __init__(self, entries: dict[str, Entry], file_systems: FileSystems | None = None) -> None:
         self._entries = entries
         self._start_ns = time.time_ns()
-        self._file_systems = FileSystems()
+        self._file_systems = FileSystems() if file_systems is None else file_systems
         self._lock = threading.Lock()
         self._seen: dict[str, Hashed] = {}
         self._walked: set[str] = set()
         self._listed: dict[str, tuple[str, ...]] = {}
         self._saved: dict[str, Entry] = {}
         self._removed: set[str] = set()
+        self._hashed = 0
 
     def fetch(
         self, path: str, look: Look = Look.FIRST, new_files: list[str] | None = None
@@ -107,13 +161,13 @@ class HashCache:
                 return seen
         try:
             info = os.stat(path)
+            if stat.S_ISREG(info.st_mode):
+                return self._fetch_file(path, info, look)
             if stat.S_ISDIR(info.st_mode):
                 enclosing = frozenset({os.path.realpath(path)})
                 hashed = self._fetch_tree(path, enclosing, look, new_files)
                 with self._lock:
                     return self._keep(path, hashed, look)
-            if stat.S_ISREG(info.st_mode):
-                return self._fetch_file(path, info, look)
             hashed = Hashed(_calc_stamp(path, info)[0], "O")
         except FileNotFoundError:
             if look is not Look.CHECK:
@@ -147,6 +201,11 @@ class HashCache:
                 for path, hashed in self._seen.items()
                 if hashed.digest[0] in "FX"
             }
+
+    def get_counts(self) -> tuple[int, int]:
+        """Return how many paths the session saw something at, each a stat or more, and how many files the cache read to hash."""
+        with self._lock:
+            return len(self._seen), self._hashed
 
     def get_listed(self) -> dict[str, tuple[str, ...]]:
         """Return calc_entries of each directory the session walked in a tree, as it last saw it, by path."""
@@ -199,6 +258,7 @@ class HashCache:
         hashed = Hashed(stamp, digest)
         hashed_entry = Entry(stamp, digest, change_ns >= self._start_ns - _RACY_MARGIN_NS)
         with self._lock:
+            self._hashed += 1
             if hashed_entry != self._entries.get(path):
                 self._entries[path] = self._saved[path] = hashed_entry
                 self._removed.discard(path)
@@ -283,10 +343,11 @@ class HashCache:
 class Snapshot:
     """The files under the root outside the output directory and hidden directories, as they stood before a session's first rule executed. Any thread may ask it."""
 
-    def __init__(self, cache: HashCache, out_dir: str) -> None:
+    def __init__(self, cache: HashCache, out_dir: str, files: Iterable[str]) -> None:
+        """Take the mark of each of `files`, which DirectoryListings.iter_files gives."""
         self._cache = cache
         self._out_dir = out_dir
-        self._marks = {path: cache.fetch_mark(path) for path in iter_listed_files(out_dir)}
+        self._marks = {path: cache.fetch_mark(path) for path in files}
         self._lock = threading.Lock()
         self._paths_by_key: dict[str, list[str]] | None = None
 
@@ -320,21 +381,142 @@ class Snapshot:
         return [self._marks[listed] for listed in paths]
 
 
-def iter_listed_files(out_dir: str) -> Iterator[str]:
-    """Yield every file under the working directory, as normalize returns them, outside `out_dir`, any other directory holding Facere's state, and any hidden directory, without entering a linked directory."""
-    for directory, subdirectories, names in os.walk("."):
-        relative = posixpath.normpath(directory.replace(os.sep, "/"))
-        if relative != "." and STATE_DIR_NAME in subdirectories and holds_state(relative):
-            subdirectories.clear()
-            continue
-        subdirectories[:] = [
-            name
-            for name in subdirectories
-            if not is_hidden_name(name)
-            and not is_within(posixpath.normpath(posixpath.join(relative, name)), out_dir)
-        ]
-        for name in names:
-            yield posixpath.normpath(posixpath.join(relative, name))
+class DirectoryListings:
+    """The listing of each directory under the root a walk enters, from `saved` where a stat vouches for it, so an unchanged directory costs one stat.
+
+    A directory's stamp changes whenever an entry is added, removed, or renamed in it, though not when a file in it is written, which a walk never needs. A saved listing is trusted where its stamp matches a stat of the directory and its file system's timestamps prove something. A listing read while its directory last changed within the margin before the clock's reading as the listings are created, which starts the session, is racy: it serves the walk that read it, but is neither trusted nor saved, so each later walk reads the directory again, as the hash cache rehashes a racy file. Any thread may walk.
+    """
+
+    def __init__(
+        self, root: str, saved: dict[str, DirectoryListing], file_systems: FileSystems
+    ) -> None:
+        self._root = root
+        self._saved = saved
+        self._start_ns = time.time_ns()
+        self._file_systems = file_systems
+        self._lock = threading.Lock()
+        # What the session last read of each directory it read rather than trusted, racy ones included.
+        self._read: dict[str, DirectoryListing] = {}
+        self._changed: dict[str, DirectoryListing | None] = {}
+        # Whether a directory was read or dropped since the last prune, so a saved listing may be reached no more.
+        self._is_prune_due = False
+
+    def walk(
+        self, out_dir: str, is_skipped: Callable[[str], bool] | None = None
+    ) -> Iterator[WalkedDirectory]:
+        """Yield each directory under the root, in pre-order with each directory's subdirectories sorted by name. Leaves out `out_dir`, hidden directories, directories holding Facere's state, linked directories, and the directories `is_skipped` names by their paths as normalize returns them, which it asks before reading them."""
+        pending = ["."]
+        while pending:
+            relative = pending.pop()
+            path = self._root if relative == "." else os.path.join(self._root, relative)
+            listing = self._fetch(relative, path)
+            if listing is None:
+                continue
+            if relative != "." and listing.has_state_dir and holds_state(path):
+                continue
+            yield WalkedDirectory(relative, path, listing)
+            prefix = "" if relative == "." else f"{relative}/"
+            for name in reversed(listing.dirs):
+                child = f"{prefix}{name}"
+                if not is_within(child, out_dir) and (is_skipped is None or not is_skipped(child)):
+                    pending.append(child)
+
+    def iter_files(self, out_dir: str) -> Iterator[str]:
+        """Yield every file in the directories walk yields, as normalize returns them."""
+        for walked in self.walk(out_dir):
+            files = walked.list_files()
+            if walked.relative == ".":
+                yield from files
+            else:
+                prefix = f"{walked.relative}/"
+                for name in files:
+                    yield f"{prefix}{name}"
+
+    def take_changes(self) -> ListingChanges:
+        """Return the changes since the last call, and forget them. Where a directory was read or dropped since, also drop the listing of each directory the saved listings no longer reach from the root, as one removed or replaced by a file."""
+        with self._lock:
+            if self._is_prune_due:
+                self._drop_unreached()
+                self._is_prune_due = False
+            changed = self._changed
+            self._changed = {}
+        return ListingChanges(
+            {path: listing for path, listing in changed.items() if listing is not None},
+            frozenset(path for path, listing in changed.items() if listing is None),
+        )
+
+    def _fetch(self, relative: str, path: str) -> DirectoryListing | None:
+        """Return the listing of the directory `relative`, at `path`, or None where no directory is there."""
+        try:
+            info = os.stat(path)
+            if not stat.S_ISDIR(info.st_mode):
+                raise NotADirectoryError(path)
+            stamp, change_ns = _calc_stamp(path, info)
+            is_trusted = self._file_systems.is_trusted(path, info)
+            saved = self._saved.get(relative)
+            if is_trusted and saved is not None and saved.stamp == stamp:
+                return saved
+            listing = _read_listing(path, stamp)
+        except OSError:
+            with self._lock:
+                self._read.pop(relative, None)
+                self._drop(relative)
+            return None
+        with self._lock:
+            self._is_prune_due = True
+            self._read[relative] = listing
+            if is_trusted and change_ns < self._start_ns - _RACY_MARGIN_NS:
+                self._saved[relative] = self._changed[relative] = listing
+            else:
+                self._drop(relative)
+        return listing
+
+    def _drop(self, relative: str) -> None:
+        """Drop the saved listing of the directory `relative`. Call it with the lock held."""
+        if self._saved.pop(relative, None) is not None:
+            self._is_prune_due = True
+            self._changed[relative] = None
+
+    def _drop_unreached(self) -> None:
+        """Drop each saved listing that no chain of listings from the root names, each as the session last read it, else as saved. Call it with the lock held."""
+        reached = set()
+        pending = ["."]
+        while pending:
+            relative = pending.pop()
+            listing = self._read.get(relative) or self._saved.get(relative)
+            if listing is None:
+                continue
+            reached.add(relative)
+            prefix = "" if relative == "." else f"{relative}/"
+            pending.extend(f"{prefix}{name}" for name in listing.dirs)
+        for relative in [relative for relative in self._saved if relative not in reached]:
+            del self._saved[relative]
+            self._changed[relative] = None
+
+
+def _read_listing(path: str, stamp: str) -> DirectoryListing:
+    dirs = []
+    files = []
+    links = []
+    has_state_dir = False
+    with os.scandir(path) as scan:
+        for entry in scan:
+            # A type that can't be read counts as a file's, as os.walk counts it.
+            try:
+                is_link = entry.is_symlink()
+                is_dir = not is_link and entry.is_dir()
+            except OSError:
+                is_link = is_dir = False
+            if is_link:
+                links.append(entry.name)
+            elif not is_dir:
+                files.append(entry.name)
+            elif not is_hidden_name(entry.name):
+                dirs.append(entry.name)
+            has_state_dir = has_state_dir or entry.name == STATE_DIR_NAME
+    return DirectoryListing(
+        stamp, tuple(sorted(dirs)), _NAME_SEPARATOR.join(files), tuple(links), has_state_dir
+    )
 
 
 def calc_entries(names: Iterable[str]) -> tuple[str, ...]:

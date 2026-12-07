@@ -33,6 +33,8 @@ _UNREADABLE_SOURCE = (OSError, LookupError, SyntaxError, ValueError)
 _PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
 # Joins the parts a fingerprint's digest is taken over, since no name or hex digest holds it.
 _SEPARATOR = "\0"
+# Types whose values hold no string, so no path, which most rules' values are.
+_STRINGLESS = frozenset({int, float, bool, bytes, type(None)})
 
 
 class Fingerprint(NamedTuple):
@@ -48,7 +50,7 @@ class Fingerprint(NamedTuple):
 
     def calc_digest(self) -> str:
         """Return the hex digest of every part, which a rule's record keeps as its fingerprint."""
-        joined = _SEPARATOR.join(item for pair in self.to_parts() for item in pair)
+        joined = _SEPARATOR.join([item for pair in self.to_parts() for item in pair])
         return hashlib.sha256(_FINGERPRINT_FORMAT + joined.encode()).hexdigest()
 
 
@@ -139,6 +141,9 @@ def hash_fingerprints(
     functions: dict[Callable[..., object], _Function] = {}
     fingerprints: dict[Definition, Fingerprint] = {}
     settings = _hash_settings(context.settings)
+    # Shared by the rules of one function, whose each= may give it thousands.
+    headers: dict[tuple[str, str], hashlib._Hash] = {}
+    codes: dict[tuple[str, tuple[str, ...]], str] = {}
     for definition in definitions:
         if definition.is_task:
             continue
@@ -147,11 +152,17 @@ def hash_fingerprints(
                 context, definition, output_keys, trees, errors
             )
         function = functions[definition.fn]
-        values, problems = _hash_values(context, definition, function, output_keys, trees)
-        errors.extend(diagnose(definition, f"{definition.label} {problem}") for problem in problems)
+        values, problems = _hash_values(context, definition, function, output_keys, trees, headers)
+        if problems:
+            errors.extend(
+                diagnose(definition, f"{definition.label} {problem}") for problem in problems
+            )
         if function.code is None or problems:
             continue
-        code = _hash_code(function.code, definition, stores, store_codes)
+        written = tuple(sorted({stores.entries[key][0] for key in definition.virtual_outputs}))
+        code = codes.get((function.code, written))
+        if code is None:
+            code = codes[function.code, written] = _hash_code(function.code, written, store_codes)
         fingerprints[definition] = Fingerprint(code, values, settings)
     return fingerprints
 
@@ -171,16 +182,13 @@ def _hash_settings(settings: Settings) -> tuple[tuple[str, str], ...]:
     return tuple(hashed)
 
 
-def _hash_code(
-    function_code: str, definition: Definition, stores: Stores, store_codes: dict[str, str]
-) -> str:
-    """Return the code part of the fingerprint of `definition`, whose function's code digests to `function_code`: that, joined by the code of each store it writes to."""
-    written = {stores.entries[key][0] for key in definition.virtual_outputs}
+def _hash_code(function_code: str, written: tuple[str, ...], store_codes: dict[str, str]) -> str:
+    """Return the code part of the fingerprint of a rule whose function's code digests to `function_code`: that, joined by the code of each store it writes to, by id in `written`, sorted."""
     if not written:
         return function_code
     digest = hashlib.sha256(_FINGERPRINT_FORMAT)
     feed(digest, b"function", function_code.encode())
-    for store_id in sorted(written):
+    for store_id in written:
         feed(digest, b"store", store_codes.get(store_id, "").encode())
     return digest.hexdigest()
 
@@ -191,8 +199,9 @@ def _hash_values(
     function: _Function,
     output_keys: Container[str],
     trees: dict[str, ast.Module],
+    headers: dict[tuple[str, str], hashlib._Hash],
 ) -> tuple[tuple[tuple[str, str], ...], list[str]]:
-    """Return the digest of the argument of each parameter of `definition` that joins its fingerprint, by name in parameter order, and what's wrong with them."""
+    """Return the digest of the argument of each parameter of `definition` that joins its fingerprint, by name in parameter order, and what's wrong with them. `headers` keeps the digest of each kind of parameter and name, fed nothing more, for every rule to copy."""
     kinds = (
         ("parameter", definition.values, output_keys),
         ("text parameter", definition.text_values, None),
@@ -204,11 +213,15 @@ def _hash_values(
         for kind, values, keys in kinds:
             if name not in values:
                 continue
-            digest = hashlib.sha256(_FINGERPRINT_FORMAT)
+            header = headers.get((kind, name))
+            if header is None:
+                header = headers[kind, name] = hashlib.sha256(_FINGERPRINT_FORMAT)
+                feed(header, kind.encode(), name.encode())
+            digest = header.copy()
             lambdas: list[types.FunctionType] = []
-            problems.extend(
-                _feed_values(context, digest, kind, {name: values[name]}, keys, lambdas)
-            )
+            problem = _feed_value(context, digest, kind, name, values[name], keys, lambdas)
+            if problem is not None:
+                problems.append(problem)
             if lambdas:
                 problems.extend(_feed_lambdas(context, digest, lambdas, trees))
             hashed.append((name, digest.hexdigest()))
@@ -289,29 +302,42 @@ def _feed_values(
     output_keys: Container[str] | None,
     lambdas: list[types.FunctionType],
 ) -> list[str]:
-    """Feed `values` to `digest`, adding the lambdas they hold to `lambdas`, and return what's wrong with them, checking paths unless `output_keys` is None."""
+    """Feed `values` to `digest`, each after its `kind` and name, adding the lambdas they hold to `lambdas`, and return what's wrong with them, checking paths unless `output_keys` is None."""
     problems = []
     for name, value in values.items():
         feed(digest, kind.encode(), name.encode())
-        try:
-            lambdas.extend(feed_value(digest, value))
-        except UnhashableValueError as error:
-            problems.append(
-                f"reads {kind} {name}, of type {error.type_name}, which Facere can't hash, since {error.reason}"
-            )
-            continue
-        if output_keys is None or isinstance(value, types.ModuleType | types.FunctionType | type):
-            continue
-        path = next(
-            (text for text in iter_strings(value) if _is_path(context, text, output_keys)), None
-        )
-        if path is None:
-            continue
-        if kind == "parameter":
-            problems.append(f"reads parameter {name}, which names the path {path} unannotated")
-        else:
-            problems.append(f"reads {kind} {name}, which names the path {path}")
+        problem = _feed_value(context, digest, kind, name, value, output_keys, lambdas)
+        if problem is not None:
+            problems.append(problem)
     return problems
+
+
+def _feed_value(
+    context: Context,
+    digest: hashlib._Hash,
+    kind: str,
+    name: str,
+    value: object,
+    output_keys: Container[str] | None,
+    lambdas: list[types.FunctionType],
+) -> str | None:
+    """Feed `value`, of the `kind` of parameter or global named `name`, to `digest`, adding the lambdas it holds to `lambdas`, and return what's wrong with it, checking paths unless `output_keys` is None."""
+    try:
+        lambdas.extend(feed_value(digest, value))
+    except UnhashableValueError as error:
+        return f"reads {kind} {name}, of type {error.type_name}, which Facere can't hash, since {error.reason}"
+    if output_keys is None or type(value) in _STRINGLESS:
+        return None
+    if isinstance(value, types.ModuleType | types.FunctionType | type):
+        return None
+    path = next(
+        (text for text in iter_strings(value) if _is_path(context, text, output_keys)), None
+    )
+    if path is None:
+        return None
+    if kind == "parameter":
+        return f"reads parameter {name}, which names the path {path} unannotated"
+    return f"reads {kind} {name}, which names the path {path}"
 
 
 def _is_path(context: Context, text: str, output_keys: Container[str]) -> bool:

@@ -5,6 +5,7 @@ import contextlib
 import os
 import sys
 import time
+from typing import TYPE_CHECKING
 
 from facere import _build, _collect, _query
 from facere._command import Commands
@@ -35,6 +36,9 @@ from facere._status import pin_status
 from facere._summary import Outcome, Summary, format_summary
 from facere._version import VERSION
 
+if TYPE_CHECKING:
+    from facere._timings import Timings
+
 _HELP_EPILOG = """\
 arguments after --:
   Facere parses nothing after --. Each ARG goes to every task among the
@@ -55,16 +59,31 @@ with a line "fac: FILE modified" or "fac: N files modified", but for the
 first, and ends with the line "fac: watching for changes".
 """
 _AUTO = "auto"
+# shutil.get_terminal_size's fallback, where no terminal or COLUMNS gives a width.
+_DEFAULT_HELP_COLUMNS = 80
 
 
 def main(args: list[str]) -> int:
     """Run the fac command line in-process with `args`, the arguments after the program name, and return its exit status."""
+    return _main(args, None)
+
+
+def console_main() -> int:
+    # Imported here, since the package imports this module.
+    import facere
+
+    return _main(sys.argv[1:], facere._STARTED)
+
+
+def _main(args: list[str], started: tuple[float, float] | None) -> int:
+    """Run the command line on `args`, where `started`, for --timings, holds the `process_time` and `perf_counter` readings as the process began importing Facere, where the command line started the process, or None where fac.main was called in-process."""
+    entry_s = time.perf_counter()
     parser = argparse.ArgumentParser(
         prog="fac",
-        usage="%(prog)s [-h] [-C DIR] [--out DIR] [-j N] [-k] [--lock-timeout SECONDS] [-q] [-v] [--watch] [--list | --check | --inputs | --outputs] [--json] [--version] [TARGET ...] [-- ARG ...]",
+        usage="%(prog)s [-h] [-C DIR] [--out DIR] [-j N] [-k] [--lock-timeout SECONDS] [-q] [-v] [--watch] [--list | --check | --inputs | --outputs] [--json] [--timings] [--version] [TARGET ...] [-- ARG ...]",
         description="Build each TARGET of the project that the fac.py files under the root define, in the order given.",
         epilog=_HELP_EPILOG,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=_build_help_formatter,
         allow_abbrev=False,
     )
     parser.add_argument(
@@ -155,7 +174,12 @@ def main(args: list[str]) -> int:
     parser.add_argument(
         "--json",
         action="store_true",
-        help='with --list or --check, print one JSON object instead of text, holding "root", the root\'s absolute path, "out", the output directory relative to it, and "records", one per rule and task, which a caller may parse, with the keys "Script against Facere" in the user docs\' Debugging page lists',
+        help='with --list or --check, print one JSON object instead of text, holding "root", the root\'s absolute path, "out", the output directory relative to it, and "records", one per rule and task, which a caller may parse, with the keys "Script against Facere" in the user docs\' Debugging page lists. With --timings, print its report as one line of JSON instead of text',
+    )
+    parser.add_argument(
+        "--timings",
+        action="store_true",
+        help="before the closing line, print to stderr where the invocation's time went: its phases, from the interpreter's start to the state saved, each fac.py's execution with its slowest imports, each rule's and task's duration, and the critical path. Its layout may change in any release, JSON included",
     )
     # A cycle of a watch, which records in the state what it observed, for the watch to poll.
     parser.add_argument("--watched", action="store_true", help=argparse.SUPPRESS)
@@ -173,8 +197,10 @@ def main(args: list[str]) -> int:
             parser.error(f"{query} builds nothing, so it takes no --watch")
         if query is not None and bool(task_args):
             parser.error(f"{query} executes no task, so it takes no arguments after --")
-        if options.json and query not in ("--list", "--check"):
-            parser.error("--json formats what --list or --check prints, so it takes one of them")
+        if options.json and query not in ("--list", "--check") and not options.timings:
+            parser.error(
+                "--json formats what --list, --check, or --timings prints, so it takes one of them"
+            )
         if query in ("--inputs", "--outputs") and not options.targets:
             parser.error(f"{query} takes the targets whose {query[2:]} to print")
         if task_args is not None and not options.targets:
@@ -185,11 +211,34 @@ def main(args: list[str]) -> int:
         return _watch(options, args, task_args)
     if options.watched:
         enable_interrupts()
-    return _invoke(options, task_args)
+    timings = None
+    if options.timings:
+        # Imported here, so an invocation without --timings pays nothing for it.
+        from facere._timings import Timings
+
+        timings = Timings(entry_s, started)
+        timings.add("arguments", time.perf_counter() - entry_s)
+    return _invoke(options, task_args, timings, is_process_start=started is not None)
 
 
-def console_main() -> int:
-    return main(sys.argv[1:])
+def _build_help_formatter(prog: str) -> argparse.HelpFormatter:
+    """Return a formatter wrapping to the width argparse's default would. argparse builds one for each argument it adds, and its default width imports shutil, which costs a no-op 4 ms."""
+    return argparse.RawDescriptionHelpFormatter(prog, width=_calc_help_width())
+
+
+def _calc_help_width() -> int:
+    """Return the columns shutil.get_terminal_size gives, less the 2 argparse leaves as a margin."""
+    try:
+        columns = int(os.environ["COLUMNS"])
+    except (KeyError, ValueError):
+        columns = 0
+    stdout = sys.__stdout__
+    if columns <= 0 and stdout is not None:
+        try:
+            columns = os.get_terminal_size(stdout.fileno()).columns
+        except (AttributeError, ValueError, OSError):
+            columns = 0
+    return (columns or _DEFAULT_HELP_COLUMNS) - 2
 
 
 def _watch(options: argparse.Namespace, args: list[str], task_args: tuple[str, ...] | None) -> int:
@@ -224,8 +273,14 @@ def _parse_seconds(text: str) -> float:
     return seconds
 
 
-def _invoke(options: argparse.Namespace, task_args: tuple[str, ...] | None) -> int:
-    """Run the invocation the parsed `options` ask for, end it on the closing line, and return its exit status."""
+def _invoke(
+    options: argparse.Namespace,
+    task_args: tuple[str, ...] | None,
+    timings: "Timings | None",
+    *,
+    is_process_start: bool,
+) -> int:
+    """Run the invocation the parsed `options` ask for, end it on the closing line, and return its exit status. Where `timings` is given, print where the time went before that line. `is_process_start` says whether the invocation started its process."""
     start_dir = os.getcwd()
     start_s = time.perf_counter()
     summary = Summary(is_query=options.query is not None)
@@ -233,12 +288,17 @@ def _invoke(options: argparse.Namespace, task_args: tuple[str, ...] | None) -> i
     if options.directory is not None:
         print(format_entering(root), file=sys.stderr)
     with watch_signals() as signals:
-        outcome = _try_run(options, task_args, root, start_dir, summary, signals)
+        outcome = _try_run(
+            options, task_args, root, start_dir, summary, signals, timings, is_process_start
+        )
     if summary.unsettled:
         print_warning(_merge(summary.unsettled, ", as for {} more rule{}"), start_dir)
     if summary.ended:
         note = _merge(summary.ended, ", and {} more recipe{}")
         print(format_line(note, "note", start_dir), file=sys.stderr)
+    if timings is not None:
+        report = [timings.format_json()] if options.json else timings.format_text()
+        print("\n".join(report), file=sys.stderr)
     if options.directory is not None:
         print(format_leaving(root), file=sys.stderr)
     print(format_summary(summary, time.perf_counter() - start_s, outcome), file=sys.stderr)
@@ -262,10 +322,12 @@ def _try_run(
     start_dir: str,
     summary: Summary,
     signals: Signals,
+    timings: "Timings | None",
+    is_process_start: bool,
 ) -> Outcome:
     """Run the invocation, printing whatever kept it from finishing, and return how it ended."""
     try:
-        _run(options, task_args, root, start_dir, summary, signals)
+        _run(options, task_args, root, start_dir, summary, signals, timings, is_process_start)
     except FacereError as error:
         print_error(error, start_dir)
         return Outcome.UNSTARTED
@@ -292,6 +354,8 @@ def _run(
     start_dir: str,
     summary: Summary,
     signals: Signals,
+    timings: "Timings | None",
+    is_process_start: bool,
 ) -> None:
     fac_py = os.path.join(root, FAC_PY_NAME)
     if not os.path.isfile(fac_py):
@@ -313,13 +377,17 @@ def _run(
         is_verbose=options.verbose,
         has_terminal=_is_terminal(sys.stdin) and _is_terminal(sys.stderr),
         commands=Commands(),
+        is_process_start=is_process_start,
         window_size=_try_fetch_window_size(),
         observed=Observed(options.targets) if options.watched else None,
+        timings=timings,
     )
     lock = OutputLock(root, out_dir)
 
     def take_lock() -> None:
-        if not lock.is_held:
+        if lock.is_held:
+            return
+        with context.timing("lock"):
             lock.take(
                 options.lock_timeout,
                 lambda line: print(f"fac: note: {line}", file=sys.stderr, flush=True),
@@ -328,13 +396,15 @@ def _run(
     with enter_root(context) as loader, activate(context):
 
         def collect() -> _collect.Project:
-            return _collect.collect(context, loader)
+            with context.timing("validate"):
+                return _collect.collect(context, loader)
 
         try:
             take_lock()
             project = collect()
             if options.query not in (None, "--check"):
-                _print_query(context, project, options.query, options.targets, options.json)
+                is_json = options.json and options.query == "--list"
+                _print_query(context, project, options.query, options.targets, is_json)
                 return
             with (
                 pin_status(sys.stderr) as status_cb,
@@ -367,6 +437,7 @@ def _run(
                 with contextlib.suppress(OSError):
                     context.observed.save(context.state_path)
             lock.give()
+            _collect.thaw(context)
 
 
 def _print_query(

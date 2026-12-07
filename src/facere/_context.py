@@ -7,18 +7,22 @@ import posixpath
 import sys
 import threading
 from collections.abc import Callable, Container, Generator, Iterator, Mapping
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NamedTuple
 
+from facere._filesystem import FileSystems
+
 if TYPE_CHECKING:
+    from facere._cache import DirectoryListings
     from facere._command import Commands
     from facere._observed import Observed
     from facere._output import Output
+    from facere._timings import Phase, Timings
 
 FAC_PY_NAME = "fac.py"
 STATE_DIR_NAME = ".fac"
 _STATE_FILE_NAME = "state.db"
 _PYCACHE_DIR_NAME = "pycache"
+_UNTIMED = contextlib.nullcontext()
 
 
 class Kind(enum.Enum):
@@ -39,15 +43,13 @@ class Console(enum.Enum):
     ON_FAILURE = enum.auto()
 
 
-@dataclass(frozen=True, slots=True)
-class Location:
+class Location(NamedTuple):
     path: str
     line: int
     column: int
 
 
-@dataclass(frozen=True, slots=True)
-class FacPy:
+class FacPy(NamedTuple):
     """A fac.py the invocation loads: `path` absolute, `relative` to the root with `/`, as `lib/fac.py`, and `scope` the name parts of its directory, `()` for the root's, or None where a directory on its path gives no name part."""
 
     path: str
@@ -55,8 +57,7 @@ class FacPy:
     scope: tuple[str, ...] | None
 
 
-@dataclass(frozen=True, slots=True)
-class Declaration:
+class Declaration(NamedTuple):
     """One application of @fac.rule or @fac.task, as the decorator received it.
 
     `fac_py` is the fac.py loading when the decorator ran, `location` the innermost line of it that led to the declaration, and `origin` the decorator's own line, which differs when a module declared it.
@@ -100,33 +101,68 @@ class Pool:
         self.size = size
 
 
-@dataclass(slots=True)
 class Recipe:
     """One executing recipe, with what the undeclared-path check and fac.add_inputs track of it.
 
     A task's commands and prints share Facere's own streams. A rule's are captured in `output`, in the order written, each chunk for stderr or else stdout, but for a command running `LIVE` and for everything after a `breakpoint()`, which sets `terminal_hold` to hold the terminal until the recipe ends, so the rest of its output shares Facere's streams as a task's does. Every path is keyed by calc_path_key, but `reported`, which keeps each reported path as normalize returns it, so two files differing only in case stay apart where the file system tells them apart. `tracked` holds the rule's inputs and outputs, `exempt` what its `str` parameters hold, and `output_keys` every output in the project. A recipe may open a shared module, but no command may name one, since what a command reads joins a fingerprint only as a declared input. `reported_names` holds the file name of every path reported outside `tracked`, dropped ones included. `virtual_inputs` and `virtual_outputs` map each fac.Virtual the rule declares to its engine key, `values` holds what fac.write set by engine key, with its digest, and `read_virtual_cb` returns a virtual input's value by engine key. `is_calling_store` holds while the recipe's thread calls a store's method, which the undeclared-path check exempts. `undeclared`, the first use the check rejected, fails the rule however the recipe treats the error, as does `misuse`, the first call a thread the recipe started made that only the recipe's own thread may.
     """
 
-    is_task: bool
-    tracked: frozenset[str]
-    order_only: frozenset[str]
-    exempt: frozenset[str]
-    shared_modules: frozenset[str]
-    output_keys: Container[str]
-    console: Console
-    reported: set[str] = field(default_factory=set)
-    reported_keys: set[str] = field(default_factory=set)
-    reported_names: set[str] = field(default_factory=set)
-    written: set[str] = field(default_factory=set)
-    virtual_inputs: Mapping[object, str] = field(default_factory=dict)
-    virtual_outputs: Mapping[object, str] = field(default_factory=dict)
-    values: dict[str, tuple[object, str]] = field(default_factory=dict)
-    read_virtual_cb: Callable[[str], object] | None = None
-    is_calling_store: bool = False
-    undeclared: UndeclaredUse | None = None
-    misuse: str | None = None
-    output: list[tuple[bool, bytes | str]] = field(default_factory=list)
-    terminal_hold: contextlib.ExitStack | None = None
+    __slots__ = (
+        "console",
+        "exempt",
+        "is_calling_store",
+        "is_task",
+        "misuse",
+        "order_only",
+        "output",
+        "output_keys",
+        "read_virtual_cb",
+        "reported",
+        "reported_keys",
+        "reported_names",
+        "shared_modules",
+        "terminal_hold",
+        "tracked",
+        "undeclared",
+        "values",
+        "virtual_inputs",
+        "virtual_outputs",
+        "written",
+    )
+
+    def __init__(
+        self,
+        is_task: bool,
+        tracked: frozenset[str],
+        order_only: frozenset[str],
+        exempt: frozenset[str],
+        shared_modules: frozenset[str],
+        output_keys: Container[str],
+        console: Console,
+        virtual_inputs: Mapping[object, str],
+        virtual_outputs: Mapping[object, str],
+        read_virtual_cb: Callable[[str], object] | None,
+    ) -> None:
+        self.is_task = is_task
+        self.tracked = tracked
+        self.order_only = order_only
+        self.exempt = exempt
+        self.shared_modules = shared_modules
+        self.output_keys = output_keys
+        self.console = console
+        self.virtual_inputs = virtual_inputs
+        self.virtual_outputs = virtual_outputs
+        self.read_virtual_cb = read_virtual_cb
+        self.reported: set[str] = set()
+        self.reported_keys: set[str] = set()
+        self.reported_names: set[str] = set()
+        self.written: set[str] = set()
+        self.values: dict[str, tuple[object, str]] = {}
+        self.is_calling_store = False
+        self.undeclared: UndeclaredUse | None = None
+        self.misuse: str | None = None
+        self.output: list[tuple[bool, bytes | str]] = []
+        self.terminal_hold: contextlib.ExitStack | None = None
 
     @property
     def shares_streams(self) -> bool:
@@ -175,36 +211,82 @@ class _Threads(threading.local):
     recipe: Recipe | None = None
 
 
-@dataclass(slots=True)
 class Context:
     """What one invocation shares.
 
-    `fac_py` is the root's fac.py. `is_loading` holds while collection finds and loads the fac.py files, and `loading` is the one executing. `exclusions` holds the parts of each pattern fac.exclude gave. `task` is the task executing, which executes alone, so any thread without a recipe of its own acts for it. `has_terminal` says whether Facere's stdin and stderr are both terminals, so a rule's command may run `LIVE`. `window_size` is the terminal's rows and columns where Facere's stderr is a terminal a rule's command may be given one like, else None. `output` is Facere's own streams while a build runs. `give_lock_cb` gives the output directory's lock on a task's request. `observed` gathers what the invocation observed where it is a cycle of a watch, else None.
+    `fac_py` is the root's fac.py. `is_loading` holds while a fac.py executes, and `loading` is that one. `listings` is each directory's listing, once collection first walks the tree, and `file_systems` what each file system the invocation meets can vouch for, which the listings and the hash cache share. `exclusions` holds the parts of each pattern fac.exclude gave. `task` is the task executing, which executes alone, so any thread without a recipe of its own acts for it. `has_terminal` says whether Facere's stdin and stderr are both terminals, so a rule's command may run `LIVE`. `window_size` is the terminal's rows and columns where Facere's stderr is a terminal a rule's command may be given one like, else None. `output` is Facere's own streams while a build runs. `give_lock_cb` gives the output directory's lock on a task's request. `observed` gathers what the invocation observed where it is a cycle of a watch, else None. `timings` gathers where the invocation's time went where --timings asks, else None. `is_process_start` says whether the invocation started its process, as the command line does, so no code but Facere's own ran before it.
     """
 
-    root: str
-    out_dir: str
-    fac_py: str
-    is_quiet: bool
-    is_verbose: bool
-    has_terminal: bool
-    commands: "Commands"
-    declarations: list[Declaration] = field(default_factory=list)
-    groups: list[GroupDeclaration] = field(default_factory=list)
-    settings: Settings = field(default_factory=Settings)
-    is_loading: bool = False
-    loading: FacPy | None = None
-    exclusions: list[tuple[str, ...]] = field(default_factory=list)
-    task: Recipe | None = None
-    window_size: tuple[int, int] | None = None
-    output: "Output | None" = None
-    give_lock_cb: Callable[[], None] | None = None
-    observed: "Observed | None" = None
-    _threads: _Threads = field(default_factory=_Threads)
-    _starters_lock: threading.Lock = field(default_factory=threading.Lock)
-    # Each thread a rule's recipe started, until that recipe ends, and each rule's recipe executing.
-    _starters: dict[threading.Thread, Recipe] = field(default_factory=dict)
-    _executing: list[Recipe] = field(default_factory=list)
+    __slots__ = (
+        "_executing",
+        "_starters",
+        "_starters_lock",
+        "_threads",
+        "commands",
+        "declarations",
+        "exclusions",
+        "fac_py",
+        "file_systems",
+        "give_lock_cb",
+        "groups",
+        "has_terminal",
+        "is_loading",
+        "is_process_start",
+        "is_quiet",
+        "is_verbose",
+        "listings",
+        "loading",
+        "observed",
+        "out_dir",
+        "output",
+        "root",
+        "settings",
+        "task",
+        "timings",
+        "window_size",
+    )
+
+    def __init__(
+        self,
+        root: str,
+        out_dir: str,
+        fac_py: str,
+        is_quiet: bool,
+        is_verbose: bool,
+        has_terminal: bool,
+        commands: "Commands",
+        is_process_start: bool,
+        window_size: tuple[int, int] | None,
+        observed: "Observed | None",
+        timings: "Timings | None",
+    ) -> None:
+        self.root = root
+        self.out_dir = out_dir
+        self.fac_py = fac_py
+        self.is_quiet = is_quiet
+        self.is_verbose = is_verbose
+        self.has_terminal = has_terminal
+        self.commands = commands
+        self.is_process_start = is_process_start
+        self.window_size = window_size
+        self.observed = observed
+        self.timings = timings
+        self.declarations: list[Declaration] = []
+        self.groups: list[GroupDeclaration] = []
+        self.settings = Settings()
+        self.is_loading = False
+        self.loading: FacPy | None = None
+        self.listings: DirectoryListings | None = None
+        self.file_systems = FileSystems()
+        self.exclusions: list[tuple[str, ...]] = []
+        self.task: Recipe | None = None
+        self.output: Output | None = None
+        self.give_lock_cb: Callable[[], None] | None = None
+        self._threads = _Threads()
+        self._starters_lock = threading.Lock()
+        # Each thread a rule's recipe started, until that recipe ends, and each rule's recipe executing.
+        self._starters: dict[threading.Thread, Recipe] = {}
+        self._executing: list[Recipe] = []
 
     @property
     def state_dir(self) -> str:
@@ -218,6 +300,10 @@ class Context:
     def pycache_dir(self) -> str:
         """The directory the bytecode of the project's own modules is cached under, relative to the root."""
         return posixpath.join(self.state_dir, _PYCACHE_DIR_NAME)
+
+    def timing(self, phase: "Phase") -> contextlib.AbstractContextManager[None]:
+        """Return a context that counts the block, on the main thread, as `phase` where --timings asks, else does nothing."""
+        return _UNTIMED if self.timings is None else self.timings.timing(phase)
 
     def find_rule_recipe(self) -> Recipe | None:
         """Return the rule's recipe the calling thread executes, or None."""
