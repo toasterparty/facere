@@ -11,10 +11,9 @@ import shutil
 import tarfile
 import tempfile
 import tomllib
-from collections.abc import Callable
 from functools import cache
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import facere as fac
 import release
@@ -22,7 +21,7 @@ from tools import benchmark_projects
 
 # The oldest release that runs this file, and the one CI runs it on, so this file may use only
 # what that release supports. Read by .github/actions/setup-fac/action.yml, so keep it on one line.
-MINIMUM_FACERE = "0.3.0"
+MINIMUM_FACERE = "0.5.0"
 
 DIST = "build/dist"
 
@@ -107,18 +106,10 @@ def _uv_run(*args: str, env: dict[str, str] | None = None) -> None:
     _uv("run", "--locked", *args, env=env)
 
 
-def _capture(*args: str) -> str:
-    """Return what the command printed, on a Facere older than 0.4 too, where fac.run returned it and fac.capture did not exist."""
-    if hasattr(fac, "capture"):
-        return fac.capture(*args)
-    legacy_run = cast("Callable[..., str]", fac.run)
-    return legacy_run(*args, quiet=True)
-
-
 @cache
 def _fetch_latest_release(repo: str) -> tuple[int, ...]:
     url = f"https://github.com/{repo}"
-    tags = _capture("git", "ls-remote", "--tags", "--refs", url)
+    tags = fac.capture("git", "ls-remote", "--tags", "--refs", url)
     return max(tuple(map(int, match.groups())) for match in RELEASE_TAG.finditer(tags))
 
 
@@ -134,12 +125,12 @@ def _bump_action_pins(text: str) -> str:
 
 
 def _fetch_current_branch() -> str:
-    return _capture("git", "branch", "--show-current").strip()
+    return fac.capture("git", "branch", "--show-current").strip()
 
 
 def _validate_wheel(directory: str, version: str) -> None:
     (wheel,) = glob.glob(f"{directory}/*.whl")
-    reported = _capture("uvx", "--isolated", "--from", wheel, "fac", "--version").strip()
+    reported = fac.capture("uvx", "--isolated", "--from", wheel, "fac", "--version").strip()
     if reported != version:
         raise ValueError(f"{wheel} reports version {reported}, not {version}")
 
@@ -170,6 +161,7 @@ def _build_release_in(scratch: str, version: str, version_file: str) -> None:
 
 fac.minimum_version(MINIMUM_FACERE)
 _validate_released_facere()
+fac.exclude("doc/examples", "test")
 PACKAGE_FILES = _find_package_files()
 VERSION_FILE = _load_pyproject()["tool"]["hatch"]["version"]["path"]
 
@@ -298,7 +290,7 @@ def dist(files: list[fac.Input] = PACKAGE_FILES, directory: fac.Output = DIST) -
 def build_release(args: fac.Args, version_file: str = VERSION_FILE) -> None:
     """Build a release of the type named after -- in a scratch clone, writing only under `build/`."""
     choice = release.parse_release_type(args)
-    current = release.parse_version(_capture("git", "show", f"HEAD:{version_file}"))
+    current = release.parse_version(fac.capture("git", "show", f"HEAD:{version_file}"))
     version = release.calc_next_version(current, choice)
     release.validate_release(version, choice, _fetch_current_branch())
     _remove_dir(RELEASE_DIR)
